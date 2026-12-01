@@ -1,0 +1,80 @@
+//! SELECT / PING and commands that no longer exist, over real TCP (D2.4, S1).
+// Allowed in test files only (Mini 2 D3h).
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod common;
+
+use common::{Client, NOT_INT, OK, start};
+use mrc_common::session::SELECT_NOT_ZERO;
+
+/// The SELECT error as it appears on the wire. Built from the shared
+/// constant, so confirming S13 changes one place.
+fn select_not_zero() -> String {
+    format!("-{SELECT_NOT_ZERO}\r\n")
+}
+
+#[tokio::test]
+async fn select_zero_succeeds_at_any_point_d2_4() {
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["SELECT", "0"], OK).await;
+    c.cmd(&["SET", "k", "v"], OK).await;
+    c.cmd(&["SELECT", "0"], OK).await;
+    c.cmd(&["select", "0"], OK).await;
+    // Still the same (only) database.
+    c.cmd(&["GET", "k"], "$1\r\nv\r\n").await;
+}
+
+#[tokio::test]
+async fn select_any_other_index_is_an_error_and_changes_nothing_s1() {
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["SET", "k", "v"], OK).await;
+    for index in ["1", "15", "16", "-1"] {
+        c.cmd(&["SELECT", index], &select_not_zero()).await;
+    }
+    c.cmd(&["GET", "k"], "$1\r\nv\r\n").await;
+}
+
+#[tokio::test]
+async fn select_argument_errors() {
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    for bad in ["abc", "00", "-0", "+0", "0.0"] {
+        c.cmd(&["SELECT", bad], NOT_INT).await;
+    }
+    let arity = "-ERR wrong number of arguments for 'select' command\r\n";
+    c.cmd(&["SELECT"], arity).await;
+    c.cmd(&["SELECT", "0", "0"], arity).await;
+    c.cmd(&["SELECT", "0"], OK).await;
+}
+
+#[tokio::test]
+async fn ping_works_with_and_without_a_message() {
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["PING"], "+PONG\r\n").await;
+    c.cmd(&["PING", "hello"], "$5\r\nhello\r\n").await;
+    c.cmd(&["PING", "a", "b"], "-ERR wrong number of arguments for 'ping' command\r\n").await;
+}
+
+#[tokio::test]
+async fn blocking_pops_are_unknown_commands() {
+    // Gone from this mini entirely (spec, D1).
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["RPUSH", "l", "a"], ":1\r\n").await;
+    c.cmd(&["BLPOP", "l", "0"], "-ERR unknown command 'BLPOP', with args beginning with: 'l' '0' \r\n").await;
+    c.cmd(&["BRPOP", "l", "0"], "-ERR unknown command 'BRPOP', with args beginning with: 'l' '0' \r\n").await;
+    // The element is still there.
+    c.cmd(&["LLEN", "l"], ":1\r\n").await;
+}
+
+#[tokio::test]
+async fn internal_commands_are_not_client_commands_yet() {
+    // D3: clients get the standard unknown-command error for MRC.*. The node
+    // has no internal commands until D8-D12 define them.
+    let addr = start().await;
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["MRC.INFO"], "-ERR unknown command 'MRC.INFO'\r\n").await;
+}

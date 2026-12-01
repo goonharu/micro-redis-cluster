@@ -1,0 +1,20 @@
+[package]
+name = "mrc-node"
+description = "Micro-Redis Cluster storage node: one actor owning all of the node's data (D1)."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+mrc-common.workspace = true
+bytes.workspace = true
+clap.workspace = true
+futures-util.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true
