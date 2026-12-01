@@ -43,6 +43,12 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q1: Demo date / deadline?
 - Q2: Tools repo URL + access (reference micro-redis client, mrc-check)?
 - Q3: Demo-day helper?
+- Q4 (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
+- Q5 (-> M2): Where does the written migration plan live? Proposal: docs/MIGRATION.md (builder writes it), README summarizes and links.
+- Q6 (-> D5): Pid files must match mrc-check's `--router-pid @run/router-<port>.pid` form.
+- Q7 (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
+  can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
+  timeout or reconnect, and pushes can't have a client-facing timeout. Decide the exact rule in D11.
 
 ## Spec facts (from SPEC.md, not up for decision)
 - S1: Only database 0. SELECT 0 succeeds; any other index is an error.
@@ -57,6 +63,8 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - S10: One membership change at a time; others may be queued or rejected.
 - S11: Failure model: no crashes, slow network, routers may be paused (SIGSTOP).
 - S12: Out of scope: replication, persistence, crash recovery, BLPOP/BRPOP, multiple DBs, pipelining.
+- S13 (🟡 to verify): SELECT with any index other than 0 returns the Redis Cluster reply. Candidate text:
+  `ERR SELECT is not allowed in cluster mode` (confirm the exact string against real Redis in cluster mode before M0).
 
 ## Decisions
 _No decisions yet._
