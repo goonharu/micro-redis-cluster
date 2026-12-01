@@ -1,0 +1,30 @@
+# ===== Rust =====
+/target/
+**/*.rs.bk
+*.pdb
+# Cargo.lock is intentionally committed (we ship binaries)
+
+# ===== macOS =====
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# ===== Editors =====
+.vscode/
+.idea/
+*.swp
+
+# ===== AI tooling (kept local, never committed) =====
+CLAUDE.md
+CLAUDE.local.md
+.claude/
+
+# ===== Course material (not republished when the repo goes public) =====
+SPEC.md
+
+# ===== Runtime artifacts =====
+/run/
+*.pid
+*.log
+/bench-out/
