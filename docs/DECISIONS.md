@@ -3,8 +3,8 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 0 / 13 decided
-- Phase: 1 (design), Round 1 in discussion
+- Decisions: 3 / 13 decided
+- Phase: 1 (design), Round 1 done, Round 2 next
 - Last updated: 2026-12-01
 
 Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
@@ -12,9 +12,9 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 ### Decision tracker
 | ID  | Topic                                                  | Round           | Status | Needed by |
 |-----|--------------------------------------------------------|-----------------|--------|-----------|
-| D1  | Starting code base (own Mini 2 / reference / hybrid)   | 1 Foundations   | 🟡     | M0        |
-| D2  | Repo layout (one crate vs workspace)                   | 1 Foundations   | 🟡     | M0        |
-| D3  | Internal protocol (RESP commands / tarpc / custom)     | 1 Foundations   | 🟡     | M1        |
+| D1  | Starting code base (own Mini 2 / reference / hybrid)   | 1 Foundations   | ✅     | M0        |
+| D2  | Repo layout (one crate vs workspace)                   | 1 Foundations   | ✅     | M0        |
+| D3  | Internal protocol (RESP commands / tarpc / custom)     | 1 Foundations   | ✅     | M1        |
 | D4  | Virtual node placement on the ring                     | 2 Static cluster| ⚪     | M1        |
 | D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ⚪     | M1        |
 | D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ⚪     | M1        |
@@ -67,7 +67,43 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   `ERR SELECT is not allowed in cluster mode` (confirm the exact string against real Redis in cluster mode before M0).
 
 ## Decisions
-_No decisions yet._
+
+## D1: Starting code base
+- **Status:** decided (2026-12-01)
+- **Options considered:** A) own Mini 2 · B) reference micro-redis from the tools repo · C) hybrid: own Mini 2 as the storage engine + the reference client for process-to-process calls
+- **Chosen:** C (hybrid)
+- **Why:** Goon owns and can defend the storage engine (Mini 2, audited, tagged 1.0.0). The spec explicitly allows borrowing parts of the reference, and its client saves writing one.
+  With only DB 0 left, Mini 2's one-actor-per-database model becomes one actor per node, so every command on a node runs strictly one at a time.
+- **No-lost-write / ownership impact:** the single actor per node makes "check ownership, then apply" atomic on the node without locks. D9/D10 will rely on this.
+- **Builder notes:**
+  - Source: Goon's Mini 2 repo at `../micro-redis` (sibling folder). READ-ONLY: copy what's needed into this repo; never edit Mini 2 and never depend on it by path.
+  - Strip: BLPOP/BRPOP, waiter queues, `DelayQueue`, blocking-pop timeouts, multi-database support. Keep one actor per node owning all data.
+  - Add: LRANGE, LLEN, multi-key EXISTS (a repeated key counts each time). Behavior and error strings per the official Redis command reference.
+  - Keep Mini 2's RESP size limits and no-panic guarantees.
+  - Reference client: use it only after its API is confirmed (blocked on Q2, tools repo access). If access isn't available by the start of M1, fall back to a small client of our own in `crates/common` (option A) and record it here as a revision.
+
+## D2: Repo layout
+- **Status:** decided (2026-12-01)
+- **Options considered:** A) one crate with several binaries · B) Cargo workspace
+- **Chosen:** B (Cargo workspace)
+- **Why:** one crate per process role gives hard boundaries, lets the ring be tested in isolation, and lets milestones and reviews target one crate at a time.
+- **No-lost-write / ownership impact:** none directly.
+- **Builder notes:**
+  - Layout: `crates/common` (RESP, ring, internal protocol messages, client, config), `crates/node`, `crates/router`, `crates/coordinator`, `crates/cluster-ctl`, `crates/bench` (experiments, M5).
+  - The CLI binary must be named `cluster-ctl` so `./target/release/cluster-ctl` exists (mrc-check uses that path). Proposed names for the others: `mrc-node`, `mrc-router`, `mrc-coordinator`; flag it if you see a problem.
+  - Shared dependency versions in `[workspace.dependencies]`. Commit `Cargo.lock`. Use the same Rust edition as Mini 2.
+
+## D3: Internal protocol
+- **Status:** decided (2026-12-01)
+- **Options considered:** A) extra RESP commands · B) tarpc · C) custom length-prefixed bincode framing
+- **Chosen:** A (extra RESP2 commands)
+- **Why:** reuses the RESP parser and client, keeps one port per node, and makes every process debuggable with plain redis-cli (e.g. `redis-cli -p 7001 MRC.INFO`), which matters for timing bugs and the live demo.
+- **No-lost-write / ownership impact:** none by itself. How data commands carry the router's epoch is decided in D9.
+- **Builder notes:**
+  - Internal commands use the `MRC.` prefix and speak RESP2 on the same port as data commands. The coordinator also speaks RESP2; `cluster-ctl` talks RESP2 to it.
+  - Routers must never forward `MRC.*` commands from clients. A client sending one gets the standard Redis unknown-command error.
+  - The exact command set is defined in D8-D12. The ring/membership encoding is defined in D4/D8.
+  - Validate every internal reply strictly; a malformed internal message is a bug to log, never a panic.
 
 <!-- Template:
 ## D#: [title]
