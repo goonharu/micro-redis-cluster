@@ -1,6 +1,6 @@
 use bytes::Bytes;
 
-/// Every RESP2 reply type (D3f).
+/// Every RESP2 reply type (Mini 2 D3f).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Frame {
     /// `+OK\r\n`

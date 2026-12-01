@@ -1,7 +1,7 @@
-//! RESP2 codec (D3): a `tokio_util::codec` Decoder + Encoder pair.
+//! RESP2 codec (Mini 2 D3): a `tokio_util::codec` Decoder + Encoder pair.
 //!
-//! - Decoder `Item = Vec<Bytes>`: a client command as its arguments (D3f).
-//! - Encoder `Item = Frame`: any RESP2 reply (D3f).
+//! - Decoder `Item = Vec<Bytes>`: a client command as its arguments (Mini 2 D3f).
+//! - Encoder `Item = Frame`: any RESP2 reply (Mini 2 D3f).
 
 mod decode;
 mod encode;
@@ -11,12 +11,12 @@ mod frame;
 pub use error::CodecError;
 pub use frame::Frame;
 
-/// Maximum size of one bulk string: 512 MB (D3c).
+/// Maximum size of one bulk string: 512 MB (Mini 2 D3c).
 pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
-/// Maximum number of elements in a request array (D3c).
+/// Maximum number of elements in a request array (Mini 2 D3c).
 pub const MAX_ARRAY_LEN: usize = 1_048_576;
 
-/// Parse a decimal integer exactly as Redis's `string2ll` does (D3k): an
+/// Parse a decimal integer exactly as Redis's `string2ll` does (Mini 2 D3k): an
 /// optional `-`, then digits without a leading zero (`0` alone is fine).
 /// No `+`, no spaces, no `-0`, and it must fit an `i64`. Used for RESP
 /// lengths and for the SELECT index.

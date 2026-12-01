@@ -4,7 +4,7 @@ use tokio_util::codec::Decoder;
 use super::{CodecError, MAX_ARRAY_LEN, MAX_BULK_LEN, RespCodec, parse_integer};
 
 /// Initial capacity for the argument vector. Never derived from the
-/// client-declared count (D3j); the vector grows as bulk strings arrive.
+/// client-declared count (Mini 2 D3j); the vector grows as bulk strings arrive.
 const INITIAL_ARGS_CAPACITY: usize = 16;
 /// A header line (`*<n>\r\n` / `$<n>\r\n`) never needs more than this many
 /// bytes; a longer line without CRLF is garbage, not a slow client.
@@ -35,7 +35,7 @@ impl Decoder for RespCodec {
                     return Ok(None);
                 };
                 match parse_integer(&line) {
-                    // `*0` and `*-1` (and below) are skipped silently (D3i).
+                    // `*0` and `*-1` (and below) are skipped silently (Mini 2 D3i).
                     Some(n) if n <= 0 => {}
                     Some(n) if n as u64 <= MAX_ARRAY_LEN as u64 => {
                         st.remaining = Some(n as usize);
@@ -52,7 +52,7 @@ impl Decoder for RespCodec {
                     return Ok(None);
                 };
                 match parse_integer(&line) {
-                    // Negative (`$-1`) is invalid inside a request (D3i).
+                    // Negative (`$-1`) is invalid inside a request (Mini 2 D3i).
                     Some(n) if n >= 0 && n as u64 <= MAX_BULK_LEN as u64 => {
                         st.bulk_len = Some(n as usize);
                     }
@@ -269,8 +269,8 @@ mod tests {
     }
 
     #[test]
-    fn lengths_are_parsed_as_strictly_as_redis_d3k() {
-        // BUG-004: Redis's string2ll allows no leading zeros and no `-0`.
+    fn lengths_are_parsed_as_strictly_as_redis_mini2_d3k() {
+        // Mini 2 BUG-004: Redis's string2ll allows no leading zeros and no `-0`.
         for input in [&b"*01\r\n$4\r\nPING\r\n"[..], b"*-0\r\n", b"*00\r\n", b"*-01\r\n"] {
             assert_eq!(protocol_msg(input), "invalid multibulk length", "{input:?}");
         }

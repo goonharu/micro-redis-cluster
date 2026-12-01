@@ -2,11 +2,11 @@ use std::io;
 
 use super::Frame;
 
-/// Codec errors (D3g).
+/// Codec errors (Mini 2 D3g).
 #[derive(Debug, thiserror::Error)]
 pub enum CodecError {
     /// Malformed RESP. Reply with [`CodecError::to_frame`], then close the
-    /// connection: the byte stream cannot be resynchronized (D3b).
+    /// connection: the byte stream cannot be resynchronized (Mini 2 D3b).
     #[error("Protocol error: {0}")]
     Protocol(String),
     /// Required by tokio-util's `Decoder`/`Encoder`. Just close.
