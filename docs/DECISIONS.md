@@ -93,6 +93,14 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - The CLI binary must be named `cluster-ctl` so `./target/release/cluster-ctl` exists (mrc-check uses that path). Proposed names for the others: `mrc-node`, `mrc-router`, `mrc-coordinator`; flag it if you see a problem.
   - Shared dependency versions in `[workspace.dependencies]`. Commit `Cargo.lock`. Use the same Rust edition as Mini 2.
 
+### D2.1-D2.5: M0 clarifications (decided 2026-12-01, from the builder's M0 plan)
+- **D2.1 Command parsing lives in `common`.** The command table, arity checks, error strings and PING/SELECT handling go in `crates/common`, so the router (M1) and the node share one parser and can never disagree. Extends D2's `common` list.
+- **D2.2 Crates are added per milestone.** M0 has only `common` and `node`; router, coordinator, cluster-ctl and bench are created in the milestone that needs them. No empty stub binaries.
+- **D2.3 Node `--port` is required** (no default) until D5 decides ports. Mini 2's 6379 would clash with the router port in the spec's example.
+- **D2.4 SELECT semantics (clarifies S1):** `SELECT 0` returns `+OK` at any point in a session (Redis Cluster behavior); Mini 2's "SELECT only as the first command" window is removed. Any other index is an error whose exact text stays `TODO(S13)` until S13 is confirmed.
+- **D2.5 Package names:** `mrc-common` and `mrc-node` (folders `crates/common`, `crates/node`), version 0.1.0.
+- **Builder note (actor):** the node actor's mailbox message is an enum from day one (e.g. `Request::Client(Command, reply)`), so M3 can add internal requests (ownership checks, epoch updates, migration) as new variants without rewriting the actor.
+
 ## D3: Internal protocol
 - **Status:** decided (2026-12-01)
 - **Options considered:** A) extra RESP commands · B) tarpc · C) custom length-prefixed bincode framing
