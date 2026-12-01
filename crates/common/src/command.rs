@@ -26,6 +26,8 @@ pub enum Command {
     Exists { keys: Vec<Bytes> },
     /// LPUSH / RPUSH with at least one value.
     Push { key: Bytes, side: Side, values: Vec<Bytes> },
+    /// LLEN: the length of the list at `key`.
+    Llen { key: Bytes },
 }
 
 /// Which end of a list a command works on.
@@ -69,6 +71,10 @@ const TABLE: &[(&str, Parser)] = &[
     }),
     ("LPUSH", |args| parse_push(args, Side::Left)),
     ("RPUSH", |args| parse_push(args, Side::Right)),
+    ("LLEN", |args| match args {
+        [key] => Ok(Command::Llen { key: key.clone() }),
+        _ => Err(Reject::Arity),
+    }),
 ];
 
 /// `LPUSH|RPUSH key value [value ...]`
@@ -200,6 +206,21 @@ mod tests {
         assert_eq!(parse(&args(&["LPUSH", "k"])), arity_err("lpush"));
         assert_eq!(parse(&args(&["RPUSH"])), arity_err("rpush"));
         assert_eq!(parse(&args(&["RPUSH", "k"])), arity_err("rpush"));
+    }
+
+    #[test]
+    fn parses_llen() {
+        assert_eq!(
+            parse(&args(&["LLEN", "k"])),
+            Ok(Command::Llen { key: Bytes::from_static(b"k") })
+        );
+        assert!(parse(&args(&["llen", "k"])).is_ok());
+    }
+
+    #[test]
+    fn llen_takes_exactly_one_key() {
+        assert_eq!(parse(&args(&["LLEN"])), arity_err("llen"));
+        assert_eq!(parse(&args(&["LLEN", "a", "b"])), arity_err("llen"));
     }
 
     #[test]

@@ -44,6 +44,7 @@ impl Db {
             Command::Set { key, value } => self.set(key, value),
             Command::Exists { keys } => self.exists(&keys),
             Command::Push { key, side, values } => self.push(key, side, values),
+            Command::Llen { key } => self.llen(&key),
         }
     }
 
@@ -86,6 +87,15 @@ impl Db {
             }
         }
         Frame::Integer(i64::try_from(list.len()).unwrap_or(i64::MAX))
+    }
+
+    /// LLEN: a missing key is an empty list (0), a string is WRONGTYPE.
+    fn llen(&self, key: &Bytes) -> Frame {
+        match self.data.get(key) {
+            Some(Value::List(list)) => Frame::Integer(i64::try_from(list.len()).unwrap_or(i64::MAX)),
+            Some(Value::String(_)) => Frame::Error(WRONGTYPE.into()),
+            None => Frame::Integer(0),
+        }
     }
 }
 
@@ -303,6 +313,41 @@ mod tests {
         let mut db = Db::new();
         assert!(matches!(push(&mut db, Side::Left, "l", &[]), Frame::Error(_)));
         assert_eq!(exists(&mut db, &["l"]), Frame::Integer(0));
+    }
+
+    fn llen(db: &mut Db, key: &str) -> Frame {
+        run(db, Command::Llen { key: b(key) })
+    }
+
+    #[test]
+    fn llen_of_a_missing_key_is_zero() {
+        let mut db = Db::new();
+        assert_eq!(llen(&mut db, "nope"), Frame::Integer(0));
+        assert_eq!(exists(&mut db, &["nope"]), Frame::Integer(0), "LLEN creates nothing");
+    }
+
+    #[test]
+    fn llen_follows_pushes() {
+        let mut db = Db::new();
+        push(&mut db, Side::Right, "l", &["a"]);
+        assert_eq!(llen(&mut db, "l"), Frame::Integer(1));
+        push(&mut db, Side::Left, "l", &["b", "c"]);
+        assert_eq!(llen(&mut db, "l"), Frame::Integer(3));
+    }
+
+    #[test]
+    fn llen_on_a_string_is_wrongtype() {
+        let mut db = Db::new();
+        set(&mut db, "s", "v");
+        assert_eq!(llen(&mut db, "s"), Frame::Error(WRONGTYPE.into()));
+    }
+
+    #[test]
+    fn llen_after_set_replaces_a_list_is_wrongtype() {
+        let mut db = Db::new();
+        push(&mut db, Side::Right, "k", &["a"]);
+        set(&mut db, "k", "s");
+        assert_eq!(llen(&mut db, "k"), Frame::Error(WRONGTYPE.into()));
     }
 
     #[test]
