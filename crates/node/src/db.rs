@@ -45,6 +45,7 @@ impl Db {
             Command::Exists { keys } => self.exists(&keys),
             Command::Push { key, side, values } => self.push(key, side, values),
             Command::Llen { key } => self.llen(&key),
+            Command::Lrange { key, start, stop } => self.lrange(&key, start, stop),
         }
     }
 
@@ -97,6 +98,35 @@ impl Db {
             None => Frame::Integer(0),
         }
     }
+
+    /// LRANGE: a missing key is an empty list, a string is WRONGTYPE.
+    fn lrange(&self, key: &Bytes, start: i64, stop: i64) -> Frame {
+        match self.data.get(key) {
+            Some(Value::List(list)) => {
+                let items = range(list.len(), start, stop)
+                    .map(|(from, to)| list.range(from..=to).cloned().map(Frame::Bulk).collect())
+                    .unwrap_or_default();
+                Frame::Array(items)
+            }
+            Some(Value::String(_)) => Frame::Error(WRONGTYPE.into()),
+            None => Frame::Array(Vec::new()),
+        }
+    }
+}
+
+/// Redis's `addListRangeReply` index rules: negative indices count from the
+/// end, `start` is clamped to 0 and `stop` to the last element. `None` when
+/// the range is empty. Returns valid indices into a list of length `len`.
+fn range(len: usize, start: i64, stop: i64) -> Option<(usize, usize)> {
+    let len = i64::try_from(len).ok()?;
+    // `len + negative` cannot overflow: both are within i64 and of opposite sign.
+    let start = (if start < 0 { len + start } else { start }).max(0);
+    let stop = if stop < 0 { len + stop } else { stop };
+    if start > stop || start >= len {
+        return None;
+    }
+    let stop = stop.min(len - 1);
+    Some((usize::try_from(start).ok()?, usize::try_from(stop).ok()?))
 }
 
 #[cfg(test)]
@@ -348,6 +378,99 @@ mod tests {
         push(&mut db, Side::Right, "k", &["a"]);
         set(&mut db, "k", "s");
         assert_eq!(llen(&mut db, "k"), Frame::Error(WRONGTYPE.into()));
+    }
+
+    fn lrange(db: &mut Db, key: &str, start: i64, stop: i64) -> Frame {
+        run(db, Command::Lrange { key: b(key), start, stop })
+    }
+
+    fn array(items: &[&str]) -> Frame {
+        Frame::Array(items.iter().map(|s| Frame::Bulk(b(s))).collect())
+    }
+
+    /// The list from the Redis LRANGE reference: `[one, two, three]`.
+    fn one_two_three() -> Db {
+        let mut db = Db::new();
+        push(&mut db, Side::Right, "l", &["one", "two", "three"]);
+        db
+    }
+
+    #[test]
+    fn lrange_matches_the_redis_reference_examples() {
+        let mut db = one_two_three();
+        assert_eq!(lrange(&mut db, "l", 0, 0), array(&["one"]));
+        assert_eq!(lrange(&mut db, "l", -3, 2), array(&["one", "two", "three"]));
+        assert_eq!(lrange(&mut db, "l", -100, 100), array(&["one", "two", "three"]));
+        assert_eq!(lrange(&mut db, "l", 5, 10), array(&[]));
+    }
+
+    #[test]
+    fn lrange_whole_list_and_slices() {
+        let mut db = one_two_three();
+        assert_eq!(lrange(&mut db, "l", 0, -1), array(&["one", "two", "three"]));
+        assert_eq!(lrange(&mut db, "l", 1, 1), array(&["two"]));
+        assert_eq!(lrange(&mut db, "l", 1, -1), array(&["two", "three"]));
+        assert_eq!(lrange(&mut db, "l", -2, -1), array(&["two", "three"]));
+        assert_eq!(lrange(&mut db, "l", 0, -3), array(&["one"]));
+    }
+
+    #[test]
+    fn lrange_empty_ranges() {
+        let mut db = one_two_three();
+        assert_eq!(lrange(&mut db, "l", 2, 1), array(&[]), "start after stop");
+        assert_eq!(lrange(&mut db, "l", 3, 3), array(&[]), "start == len");
+        assert_eq!(lrange(&mut db, "l", 0, -4), array(&[]), "stop before the head");
+        assert_eq!(lrange(&mut db, "l", -100, -50), array(&[]), "both before the head");
+        assert_eq!(lrange(&mut db, "l", -1, -2), array(&[]));
+    }
+
+    #[test]
+    fn lrange_extreme_indices_never_panic() {
+        let mut db = one_two_three();
+        let all = array(&["one", "two", "three"]);
+        assert_eq!(lrange(&mut db, "l", i64::MIN, i64::MAX), all);
+        assert_eq!(lrange(&mut db, "l", i64::MIN, i64::MIN), array(&[]));
+        assert_eq!(lrange(&mut db, "l", i64::MAX, i64::MAX), array(&[]));
+        assert_eq!(lrange(&mut db, "l", i64::MAX, i64::MIN), array(&[]));
+        assert_eq!(lrange(&mut db, "l", 0, i64::MAX), all);
+    }
+
+    #[test]
+    fn lrange_of_a_missing_key_is_an_empty_array() {
+        let mut db = Db::new();
+        assert_eq!(lrange(&mut db, "nope", 0, -1), array(&[]));
+        assert_eq!(exists(&mut db, &["nope"]), Frame::Integer(0), "LRANGE creates nothing");
+    }
+
+    #[test]
+    fn lrange_on_a_string_is_wrongtype() {
+        let mut db = Db::new();
+        set(&mut db, "s", "v");
+        assert_eq!(lrange(&mut db, "s", 0, -1), Frame::Error(WRONGTYPE.into()));
+    }
+
+    #[test]
+    fn lrange_does_not_change_the_list() {
+        let mut db = one_two_three();
+        lrange(&mut db, "l", 0, 0);
+        assert_eq!(list_of(&db, "l"), bs(&["one", "two", "three"]));
+    }
+
+    #[test]
+    fn lrange_shows_lpush_order() {
+        let mut db = Db::new();
+        push(&mut db, Side::Left, "l", &["a", "b", "c"]);
+        assert_eq!(lrange(&mut db, "l", 0, -1), array(&["c", "b", "a"]));
+    }
+
+    #[test]
+    fn range_follows_redis_rules() {
+        assert_eq!(range(0, 0, -1), None, "empty list");
+        assert_eq!(range(5, 0, -1), Some((0, 4)));
+        assert_eq!(range(5, -2, 100), Some((3, 4)));
+        assert_eq!(range(5, -100, 1), Some((0, 1)));
+        assert_eq!(range(5, 4, 4), Some((4, 4)));
+        assert_eq!(range(5, 5, 9), None);
     }
 
     #[test]

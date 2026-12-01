@@ -8,7 +8,11 @@
 
 use bytes::Bytes;
 
-use crate::resp::Frame;
+use crate::resp::{self, Frame};
+
+/// Redis's reply to an argument that must be an integer and is not (or does
+/// not fit an `i64`).
+pub(crate) const NOT_AN_INTEGER: &str = "ERR value is not an integer or out of range";
 
 /// Longest command name echoed in an "unknown command" error (Redis `%.128s`).
 const MAX_ECHOED_NAME_BYTES: usize = 128;
@@ -28,6 +32,9 @@ pub enum Command {
     Push { key: Bytes, side: Side, values: Vec<Bytes> },
     /// LLEN: the length of the list at `key`.
     Llen { key: Bytes },
+    /// LRANGE: elements `start..=stop` of the list at `key`, as given by the
+    /// client (negative counts from the end; normalized by the node).
+    Lrange { key: Bytes, start: i64, stop: i64 },
 }
 
 /// Which end of a list a command works on.
@@ -42,9 +49,7 @@ pub enum Side {
 enum Reject {
     /// Wrong argument count: the standard arity error.
     Arity,
-    /// Any other error, sent as is. Unused until a command can fail on
-    /// something other than arity (LRANGE's indices, M0 step 6).
-    #[allow(dead_code)]
+    /// Any other error, sent as is.
     Reply(Frame),
 }
 
@@ -75,7 +80,21 @@ const TABLE: &[(&str, Parser)] = &[
         [key] => Ok(Command::Llen { key: key.clone() }),
         _ => Err(Reject::Arity),
     }),
+    ("LRANGE", parse_lrange),
 ];
+
+/// `LRANGE key start stop`. As in Redis: arity first, then `start`, then
+/// `stop` must be integers (`string2ll`). The key's type is checked later, by
+/// the node, so an index error wins over WRONGTYPE, as in Redis.
+fn parse_lrange(args: &[Bytes]) -> Result<Command, Reject> {
+    let [key, start, stop] = args else {
+        return Err(Reject::Arity);
+    };
+    let index = |raw: &Bytes| {
+        resp::parse_integer(raw).ok_or_else(|| Reject::Reply(Frame::Error(NOT_AN_INTEGER.into())))
+    };
+    Ok(Command::Lrange { key: key.clone(), start: index(start)?, stop: index(stop)? })
+}
 
 /// `LPUSH|RPUSH key value [value ...]`
 fn parse_push(args: &[Bytes], side: Side) -> Result<Command, Reject> {
@@ -221,6 +240,44 @@ mod tests {
     fn llen_takes_exactly_one_key() {
         assert_eq!(parse(&args(&["LLEN"])), arity_err("llen"));
         assert_eq!(parse(&args(&["LLEN", "a", "b"])), arity_err("llen"));
+    }
+
+    fn lrange(start: i64, stop: i64) -> Result<Command, Frame> {
+        Ok(Command::Lrange { key: Bytes::from_static(b"k"), start, stop })
+    }
+
+    #[test]
+    fn parses_lrange() {
+        assert_eq!(parse(&args(&["LRANGE", "k", "0", "-1"])), lrange(0, -1));
+        assert_eq!(parse(&args(&["lrange", "k", "-3", "2"])), lrange(-3, 2));
+        assert_eq!(
+            parse(&args(&["LRANGE", "k", "-9223372036854775808", "9223372036854775807"])),
+            lrange(i64::MIN, i64::MAX)
+        );
+    }
+
+    #[test]
+    fn lrange_takes_a_key_and_two_indices() {
+        assert_eq!(parse(&args(&["LRANGE"])), arity_err("lrange"));
+        assert_eq!(parse(&args(&["LRANGE", "k"])), arity_err("lrange"));
+        assert_eq!(parse(&args(&["LRANGE", "k", "0"])), arity_err("lrange"));
+        assert_eq!(parse(&args(&["LRANGE", "k", "0", "1", "2"])), arity_err("lrange"));
+    }
+
+    #[test]
+    fn arity_is_checked_before_the_indices() {
+        assert_eq!(parse(&args(&["LRANGE", "k", "x"])), arity_err("lrange"));
+    }
+
+    #[test]
+    fn lrange_indices_must_be_strict_integers() {
+        let not_int = Err(Frame::Error(NOT_AN_INTEGER.into()));
+        // As Redis's string2ll (Mini 2 D3k): no spaces, `+`, leading zeros, `-0`
+        // or decimals, and it must fit an i64.
+        for bad in ["x", "", "1.5", " 1", "1 ", "+1", "01", "-0", "1e3", "9223372036854775808"] {
+            assert_eq!(parse(&args(&["LRANGE", "k", bad, "0"])), not_int, "start {bad:?}");
+            assert_eq!(parse(&args(&["LRANGE", "k", "0", bad])), not_int, "stop {bad:?}");
+        }
     }
 
     #[test]
