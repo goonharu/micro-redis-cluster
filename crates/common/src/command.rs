@@ -161,7 +161,7 @@ pub(crate) fn wrong_arity(command: &str) -> Frame {
 /// at a NUL byte); the name is capped at 128 bytes and the args share a
 /// 128-byte budget, quotes included. The encoder turns CR/LF into spaces, as
 /// Redis.
-pub fn unknown_command(name: &Bytes, args: &[Bytes]) -> Frame {
+pub(crate) fn unknown_command(name: &Bytes, args: &[Bytes]) -> Frame {
     let mut msg = b"ERR unknown command '".to_vec();
     msg.extend_from_slice(c_str(name, MAX_ECHOED_NAME_BYTES));
     msg.push(b'\'');

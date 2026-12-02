@@ -3,7 +3,7 @@
 // Allowed in test files only (Mini 2 D3h).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpStream;
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
@@ -47,6 +47,63 @@ fn a_port_in_use_gives_a_clear_message() {
     assert!(text.contains("already in use"), "{text}");
     assert!(text.contains("--port"), "names the flag to fix it: {text}");
     assert!(!text.contains("Os {"), "no debug struct: {text}");
+}
+
+#[test]
+fn a_wildcard_bind_needs_advertise_g9() {
+    for bind in ["0.0.0.0", "::"] {
+        let out = mrc_node()
+            .args(["--port", "7001", "--bind", bind])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "must refuse to start on {bind}");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(text.contains("--advertise"), "names the flag: {text}");
+    }
+}
+
+#[test]
+fn a_bad_advertise_value_is_refused() {
+    let out = mrc_node()
+        .args(["--port", "7001", "--advertise", "nonsense"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let text = String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("expected host:port"), "{text}");
+}
+
+#[test]
+fn the_advertised_address_and_pid_are_reported_g9_g16() {
+    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = free.local_addr().unwrap();
+    drop(free);
+    let mut node = Running(
+        mrc_node()
+            .args(["--port", &addr.port().to_string()])
+            .args(["--advertise", "node.example:7001"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut line = String::new();
+    BufReader::new(node.0.stdout.take().unwrap())
+        .read_line(&mut line)
+        .unwrap();
+    assert!(line.contains("node{addr=node.example:7001}"), "{line}");
+    assert!(line.contains("listening"), "{line}");
+
+    let mut c = TcpStream::connect(addr).unwrap();
+    c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    c.write_all(b"*1\r\n$8\r\nMRC.INFO\r\n").unwrap();
+    let text = format!(
+        "role:node\r\naddr:node.example:7001\r\nepoch:0\r\npid:{}\r\nkeys:0\r\n",
+        node.0.id()
+    );
+    let expected = format!("${}\r\n{text}\r\n", text.len());
+    let mut got = vec![0; expected.len()];
+    c.read_exact(&mut got).unwrap();
+    assert_eq!(String::from_utf8_lossy(&got), expected);
 }
 
 /// Kills the process when the test ends, pass or fail.

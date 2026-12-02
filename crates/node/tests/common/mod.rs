@@ -28,7 +28,7 @@ pub const NOT_INT: &str = "-ERR value is not an integer or out of range\r\n";
 pub async fn start_with(config: ServerConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
-    tokio::spawn(server::run(listener, config));
+    tokio::spawn(async move { server::run(listener, &addr.to_string(), config).await });
     addr
 }
 

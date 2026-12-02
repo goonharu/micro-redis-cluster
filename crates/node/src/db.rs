@@ -49,6 +49,11 @@ impl Db {
         }
     }
 
+    /// How many keys the node holds.
+    pub fn key_count(&self) -> usize {
+        self.data.len()
+    }
+
     fn get(&self, key: &Bytes) -> Frame {
         match self.data.get(key) {
             Some(Value::String(value)) => Frame::Bulk(value.clone()),

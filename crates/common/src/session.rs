@@ -29,6 +29,17 @@ pub enum Role {
     Coordinator,
 }
 
+impl Role {
+    /// The role's name in `MRC.INFO`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Node => "node",
+            Self::Router => "router",
+            Self::Coordinator => "coordinator",
+        }
+    }
+}
+
 /// An internal (`MRC.*`) command that the process's role accepts (D3).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Internal {

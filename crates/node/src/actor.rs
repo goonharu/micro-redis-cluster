@@ -27,6 +27,8 @@ pub enum Request {
         command: Command,
         reply: oneshot::Sender<Frame>,
     },
+    /// How many keys the node holds, for `MRC.INFO` (D6d).
+    KeyCount { reply: oneshot::Sender<usize> },
 }
 
 /// Handle to the node's actor. Cloning is cheap; every connection holds one.
@@ -60,6 +62,11 @@ fn handle(db: &mut Db, request: Request) {
                 debug!("client gone before its reply was sent");
             }
         }
+        Request::KeyCount { reply } => {
+            if reply.send(db.key_count()).is_err() {
+                debug!("client gone before its reply was sent");
+            }
+        }
     }
 }
 
@@ -72,9 +79,18 @@ pub async fn call(node: &NodeHandle, command: Command) -> Option<Frame> {
     answer.await.ok()
 }
 
+/// How many keys the node holds. `None` means the actor is gone, as for
+/// [`call`].
+pub async fn key_count(node: &NodeHandle) -> Option<usize> {
+    let (reply, answer) = oneshot::channel();
+    node.send(Request::KeyCount { reply }).await.ok()?;
+    answer.await.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use mrc_common::command::Side;
 
     use super::*;
 
@@ -150,5 +166,23 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Request>(1);
         drop(rx);
         assert_eq!(call(&tx, get("k")).await, None);
+        assert_eq!(key_count(&tx).await, None);
+    }
+
+    #[tokio::test]
+    async fn key_count_counts_keys_not_writes_or_list_items() {
+        let node = spawn();
+        assert_eq!(key_count(&node).await, Some(0));
+        call(&node, set("k", "v")).await;
+        call(&node, set("k", "w")).await;
+        let push = Command::Push {
+            key: b("l"),
+            side: Side::Right,
+            values: vec![b("a"), b("b")],
+        };
+        call(&node, push).await;
+        // Reading a missing key does not create it.
+        call(&node, get("nope")).await;
+        assert_eq!(key_count(&node).await, Some(2));
     }
 }

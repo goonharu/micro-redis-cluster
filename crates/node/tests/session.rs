@@ -98,11 +98,32 @@ async fn blocking_pops_are_unknown_commands() {
 }
 
 #[tokio::test]
-async fn internal_commands_are_not_client_commands_yet() {
-    // D3: clients get the standard unknown-command error for MRC.*. The node
-    // has no internal commands until D8-D12 define them.
+async fn mrc_info_describes_the_node_d6d() {
+    let addr = start().await;
+    let pid = std::process::id();
+    let info = |keys: usize| {
+        let text = format!("role:node\r\naddr:{addr}\r\nepoch:0\r\npid:{pid}\r\nkeys:{keys}\r\n");
+        format!("${}\r\n{text}\r\n", text.len())
+    };
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["MRC.INFO"], &info(0)).await;
+    c.cmd(&["SET", "a", "1"], OK).await;
+    c.cmd(&["SET", "a", "2"], OK).await;
+    c.cmd(&["RPUSH", "l", "x", "y"], ":2\r\n").await;
+    c.cmd(&["mrc.info"], &info(2)).await;
+    c.cmd(
+        &["MRC.INFO", "x"],
+        "-ERR wrong number of arguments for 'mrc.info' command\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn other_internal_commands_are_unknown_to_a_node() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
-    c.cmd(&["MRC.INFO"], "-ERR unknown command 'MRC.INFO'\r\n")
-        .await;
+    for name in ["MRC.RING", "MRC.STATUS", "MRC.FOO"] {
+        c.cmd(&[name], &format!("-ERR unknown command '{name}'\r\n"))
+            .await;
+    }
 }
