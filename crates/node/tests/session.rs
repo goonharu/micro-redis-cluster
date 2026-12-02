@@ -5,13 +5,11 @@
 mod common;
 
 use common::{Client, NOT_INT, OK, start};
-use mrc_common::session::SELECT_NOT_ZERO;
 
-/// The SELECT error as it appears on the wire. Built from the shared
-/// constant, so confirming S13 changes one place.
-fn select_not_zero() -> String {
-    format!("-{SELECT_NOT_ZERO}\r\n")
-}
+/// The SELECT errors, byte for byte as on the wire (S13).
+const SELECT_NOT_ZERO: &str = "-ERR SELECT is not allowed in cluster mode\r\n";
+const SELECT_OUT_OF_RANGE: &str =
+    "-ERR value is out of range, value must between -2147483648 and 2147483647\r\n";
 
 #[tokio::test]
 async fn select_zero_succeeds_at_any_point_d2_4() {
@@ -30,8 +28,17 @@ async fn select_any_other_index_is_an_error_and_changes_nothing_s1() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
     c.cmd(&["SET", "k", "v"], OK).await;
-    for index in ["1", "15", "16", "-1"] {
-        c.cmd(&["SELECT", index], &select_not_zero()).await;
+    for index in ["1", "15", "16", "-1", "2147483647", "-2147483648"] {
+        c.cmd(&["SELECT", index], SELECT_NOT_ZERO).await;
+    }
+    for index in [
+        "2147483648",
+        "-2147483649",
+        "5000000000",
+        "9223372036854775807",
+        "-9223372036854775808",
+    ] {
+        c.cmd(&["SELECT", index], SELECT_OUT_OF_RANGE).await;
     }
     c.cmd(&["GET", "k"], "$1\r\nv\r\n").await;
 }
@@ -40,7 +47,15 @@ async fn select_any_other_index_is_an_error_and_changes_nothing_s1() {
 async fn select_argument_errors() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
-    for bad in ["abc", "00", "-0", "+0", "0.0"] {
+    for bad in [
+        "abc",
+        "00",
+        "-0",
+        "+0",
+        "0.0",
+        "9223372036854775808",
+        "-9223372036854775809",
+    ] {
         c.cmd(&["SELECT", bad], NOT_INT).await;
     }
     let arity = "-ERR wrong number of arguments for 'select' command\r\n";

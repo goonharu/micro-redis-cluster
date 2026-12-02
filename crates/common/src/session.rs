@@ -11,12 +11,14 @@ use bytes::Bytes;
 use crate::command::{self, Command, NOT_AN_INTEGER, wrong_arity};
 use crate::resp::{self, Frame};
 
-/// Reply to `SELECT n` for any integer `n` other than 0 (S1, D2.4).
-///
-/// TODO(S13): unconfirmed. This is the candidate text from DECISIONS S13;
-/// confirm it byte for byte against real Redis in cluster mode, including
-/// what Redis says for integers outside the 32-bit range.
+/// Reply to `SELECT n` for any 32-bit integer `n` other than 0 (S13, confirmed
+/// against Redis 8.10.2 in cluster mode).
 pub const SELECT_NOT_ZERO: &str = "ERR SELECT is not allowed in cluster mode";
+
+/// Reply to `SELECT n` for an integer `n` that fits an `i64` but not an `i32`
+/// (S13). Redis's own wording, including the missing "be".
+pub const SELECT_OUT_OF_RANGE: &str =
+    "ERR value is out of range, value must between -2147483648 and 2147483647";
 
 /// What the connection task should do with one command.
 #[derive(Debug, PartialEq, Eq)]
@@ -56,14 +58,16 @@ fn ping(args: &[Bytes]) -> Frame {
 }
 
 /// `SELECT index` (S1, D2.4): only DB 0 exists, and selecting it is fine at
-/// any point in a session. Checks in Redis's order: arity, then a strict
-/// integer (`string2ll`, Mini 2 D3k), then the index itself.
+/// any point in a session. Checks in Redis's order (S13): arity, then a strict
+/// integer (`string2ll`, Mini 2 D3k), then the 32-bit range, then the index
+/// itself.
 fn select(args: &[Bytes]) -> Frame {
     let [index] = args else {
         return wrong_arity("select");
     };
     match resp::parse_integer(index) {
         None => Frame::Error(NOT_AN_INTEGER.into()),
+        Some(n) if i32::try_from(n).is_err() => Frame::Error(SELECT_OUT_OF_RANGE.into()),
         Some(0) => Frame::Simple("OK".into()),
         Some(_) => Frame::Error(SELECT_NOT_ZERO.into()),
     }
@@ -109,16 +113,25 @@ mod tests {
     }
 
     #[test]
-    fn select_any_other_index_is_an_error_s1() {
+    fn select_any_other_32_bit_index_is_the_cluster_mode_error_s13() {
+        let expected = err("ERR SELECT is not allowed in cluster mode");
+        for index in ["1", "15", "16", "-1", "2147483647", "-2147483648"] {
+            assert_eq!(run(&["SELECT", index]), expected, "{index:?}");
+        }
+    }
+
+    #[test]
+    fn select_outside_the_32_bit_range_is_a_range_error_s13() {
+        let expected =
+            err("ERR value is out of range, value must between -2147483648 and 2147483647");
         for index in [
-            "1",
-            "15",
-            "16",
-            "-1",
+            "2147483648",
+            "-2147483649",
+            "5000000000",
             "9223372036854775807",
             "-9223372036854775808",
         ] {
-            assert_eq!(run(&["SELECT", index]), err(SELECT_NOT_ZERO), "{index:?}");
+            assert_eq!(run(&["SELECT", index]), expected, "{index:?}");
         }
     }
 
@@ -136,6 +149,7 @@ mod tests {
             "-0",
             "1.5",
             "9223372036854775808",
+            "-9223372036854775809",
         ] {
             assert_eq!(run(&["SELECT", bad]), err(NOT_AN_INTEGER), "{bad:?}");
         }
