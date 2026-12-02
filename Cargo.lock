@@ -259,6 +259,7 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "mrc-common",
+ "mrc-node",
  "thiserror",
  "tokio",
  "tracing",

@@ -54,6 +54,33 @@ pub enum Command {
     },
 }
 
+impl Command {
+    /// The command as arguments, name first: what a router sends to a node.
+    /// Parsing them gives the same command back.
+    pub fn into_args(self) -> Vec<Bytes> {
+        let word = |text: &'static str| Bytes::from_static(text.as_bytes());
+        match self {
+            Self::Get { key } => vec![word("GET"), key],
+            Self::Set { key, value } => vec![word("SET"), key, value],
+            Self::Exists { keys } => [vec![word("EXISTS")], keys].concat(),
+            Self::Push { key, side, values } => {
+                let name = match side {
+                    Side::Left => "LPUSH",
+                    Side::Right => "RPUSH",
+                };
+                [vec![word(name), key], values].concat()
+            }
+            Self::Llen { key } => vec![word("LLEN"), key],
+            Self::Lrange { key, start, stop } => vec![
+                word("LRANGE"),
+                key,
+                start.to_string().into(),
+                stop.to_string().into(),
+            ],
+        }
+    }
+}
+
 /// Which end of a list a command works on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Side {
@@ -260,6 +287,32 @@ mod tests {
                 values: args(&["a"])
             })
         );
+    }
+
+    #[test]
+    fn into_args_parses_back_to_the_same_command() {
+        for parts in [
+            &["GET", "k"][..],
+            &["SET", "k", "v"],
+            &["SET", "k", ""],
+            &["EXISTS", "a"],
+            &["EXISTS", "a", "b", "a"],
+            &["LPUSH", "k", "a"],
+            &["RPUSH", "k", "a", "b", "a"],
+            &["LLEN", "k"],
+            &["LRANGE", "k", "0", "-1"],
+            &["LRANGE", "k", "-9223372036854775808", "9223372036854775807"],
+        ] {
+            let command = parse(&args(parts)).unwrap();
+            assert_eq!(command.clone().into_args(), args(parts));
+            assert_eq!(parse(&command.clone().into_args()), Ok(command));
+        }
+        let raw = Bytes::from_static(b"\r\n\x00\xff");
+        let command = Command::Set {
+            key: raw.clone(),
+            value: raw,
+        };
+        assert_eq!(parse(&command.clone().into_args()), Ok(command));
     }
 
     #[test]

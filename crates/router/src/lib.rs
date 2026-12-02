@@ -2,3 +2,4 @@
 //! their keys.
 
 pub mod pool;
+pub mod routing;
