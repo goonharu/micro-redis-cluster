@@ -1,15 +1,18 @@
-//! RESP2 codec (Mini 2 D3): a `tokio_util::codec` Decoder + Encoder pair.
+//! RESP2 codecs (Mini 2 D3), as `tokio_util::codec` decoders and encoders.
 //!
 //! - Decoder `Item = Vec<Bytes>`: a client command as its arguments (Mini 2 D3f).
 //! - Encoder `Item = Frame`: any RESP2 reply (Mini 2 D3f).
+//! - [`ReplyCodec`] decodes replies, for our own internal client (D1.1).
 
 mod decode;
 mod encode;
 mod error;
 mod frame;
+mod reply;
 
 pub use error::CodecError;
 pub use frame::Frame;
+pub use reply::ReplyCodec;
 
 /// Maximum size of one bulk string: 512 MB (Mini 2 D3c).
 pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
@@ -53,13 +56,31 @@ mod tests {
 
     #[test]
     fn parse_integer_follows_redis_string2ll() {
-        for (raw, n) in [("0", 0), ("7", 7), ("-1", -1), ("10", 10), ("-9223372036854775808", i64::MIN)] {
+        for (raw, n) in [
+            ("0", 0),
+            ("7", 7),
+            ("-1", -1),
+            ("10", 10),
+            ("-9223372036854775808", i64::MIN),
+        ] {
             assert_eq!(parse_integer(raw.as_bytes()), Some(n), "{raw:?}");
         }
         assert_eq!(parse_integer(b"9223372036854775807"), Some(i64::MAX));
         for bad in [
-            "", "-", "+1", " 1", "1 ", "00", "007", "-0", "-01", "1.0", "1e3", "abc",
-            "9223372036854775808", "-9223372036854775809",
+            "",
+            "-",
+            "+1",
+            " 1",
+            "1 ",
+            "00",
+            "007",
+            "-0",
+            "-01",
+            "1.0",
+            "1e3",
+            "abc",
+            "9223372036854775808",
+            "-9223372036854775809",
         ] {
             assert_eq!(parse_integer(bad.as_bytes()), None, "{bad:?}");
         }

@@ -49,6 +49,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q7 (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
   can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
   timeout or reconnect, and pushes can't have a client-facing timeout. Decide the exact rule in D11.
+- Q8 (-> D8/D9, from M1-G9): a node's ID for ownership checks must equal the exact string given to `add-node` (D4). D8 should have the coordinator tell each node its ID; the node warns if it differs from `--advertise`.
 
 ## Spec facts (from SPEC.md, not up for decision)
 - S1: Only database 0. SELECT 0 succeeds; any other index is an error.
@@ -63,8 +64,12 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - S10: One membership change at a time; others may be queued or rejected.
 - S11: Failure model: no crashes, slow network, routers may be paused (SIGSTOP).
 - S12: Out of scope: replication, persistence, crash recovery, BLPOP/BRPOP, multiple DBs, pipelining.
-- S13 (🟡 to verify): SELECT with any index other than 0 returns the Redis Cluster reply. Candidate text:
-  `ERR SELECT is not allowed in cluster mode` (confirm the exact string against real Redis in cluster mode before M0).
+- S13 (✅ confirmed 2026-12-02 against Redis 8.10.2 in cluster mode): SELECT is checked in this order, byte for byte:
+  1. wrong arity -> the standard arity error;
+  2. not an integer, or beyond the 64-bit range (e.g. `abc`, `9223372036854775808`) -> `ERR value is not an integer or out of range`;
+  3. an integer outside the 32-bit range (e.g. `5000000000`, `2147483648`, `-2147483649`) -> `ERR value is out of range, value must between -2147483648 and 2147483647` (Redis's own wording, including the missing "be");
+  4. `0` -> `+OK`; any other 32-bit integer (e.g. `1`, `2147483647`, `-1`) -> `ERR SELECT is not allowed in cluster mode`.
+  Tests cover the boundaries `2147483647`, `2147483648`, `-2147483648`, `-2147483649` and the 64-bit extremes. The M0 tests that asserted the cluster-mode error for 64-bit extremes are wrong and must be fixed (separate fix commit before M1 step 8).
 
 ### Checker facts (from ../goms-2026-t1-tools/mrc-check/README.md)
 - S14: Workload uses only PING, SET, GET, RPUSH, `LRANGE key 0 -1`, LLEN. Default 16 clients, one TCP connection each, spread round-robin across routers; 2000 req/s total; 100 string keys + 50 list keys.
@@ -118,7 +123,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **D2.1 Command parsing lives in `common`.** The command table, arity checks, error strings and PING/SELECT handling go in `crates/common`, so the router (M1) and the node share one parser and can never disagree. Extends D2's `common` list.
 - **D2.2 Crates are added per milestone.** M0 has only `common` and `node`; router, coordinator, cluster-ctl and bench are created in the milestone that needs them. No empty stub binaries.
 - **D2.3 Node `--port` is required** (no default) until D5 decides ports. Mini 2's 6379 would clash with the router port in the spec's example.
-- **D2.4 SELECT semantics (clarifies S1):** `SELECT 0` returns `+OK` at any point in a session (Redis Cluster behavior); Mini 2's "SELECT only as the first command" window is removed. Any other index is an error whose exact text stays `TODO(S13)` until S13 is confirmed.
+- **D2.4 SELECT semantics (clarifies S1):** `SELECT 0` returns `+OK` at any point in a session (Redis Cluster behavior); Mini 2's "SELECT only as the first command" window is removed. Any other index is an error; the exact checks and texts are in S13 (confirmed 2026-12-02).
 - **D2.5 Package names:** `mrc-common` and `mrc-node` (folders `crates/common`, `crates/node`), version 0.1.0.
 - **Builder note (actor):** the node actor's mailbox message is an enum from day one (e.g. `Request::Client(Command, reply)`), so M3 can add internal requests (ownership checks, epoch updates, migration) as new variants without rewriting the actor.
 
@@ -153,7 +158,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 ## D5: Ports, startup scripts, pid files
 - **Status:** decided (2026-12-02)
 - **Why:** mrc-check has hard contracts here (S17-S19); these choices make the spec's example command work as-is and avoid two traps (a node that isn't listening yet, and a pid that isn't the real process).
-- **D5a Default ports (local cluster):** coordinator `7000`, nodes `7001`-`7003`, routers `6379` and `6380`, matching the spec and mrc-check examples exactly. (Any local Redis on 6379 must be stopped first.)
+- **D5a Default ports (local cluster):** coordinator `7070` (REVISED by M1-G2: macOS AirPlay Receiver holds `*:7000`), nodes `7001`-`7003`, routers `6379` and `6380`. mrc-check only sees the coordinator through our `--ctl` flag, so this is invisible to it. The README explains why it isn't 7000. (Any local Redis on 6379 must be stopped first.)
 - **D5b `start-node.sh` port:** start at `7100 + MRC_NODE_SEQ`; if that port is busy, try the next one, up to 50 tries, then fail with a clear message. TRAP: the script must wait until the node actually answers `PING` (retry for up to ~5s) BEFORE printing `host:port` as its last stdout line and exiting.
 - **D5c Bind vs advertised address:** scripts read `MRC_BIND` (default `127.0.0.1`; `0.0.0.0` for multi-machine) and `MRC_HOST` (advertised host, default `127.0.0.1`), and the node's ID/printed address is `$MRC_HOST:$PORT`. Binaries keep `--bind`.
 - **D5d Pid files and logs:** `run/<role>-<port>.pid` and `run/<role>-<port>.log` (e.g. `run/router-6380.pid`, matching mrc-check's `--router-pid @run/router-6380.pid`). The script writes `$!` after starting the process in the background. TRAP: scripts start the BUILT release binary directly (`target/release/mrc-router` etc.), never via `cargo run`, otherwise `$!` is cargo's pid and SIGSTOP pauses cargo instead of the router. Node output goes to its log file, not the script's stdout.
@@ -188,6 +193,37 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **D7d mrc-check:** `cargo test` stays self-contained (no dependency on the tools repo). mrc-check runs via `scripts/check.sh` as a milestone gate: M3 = default schedule, 1 router; M4 = 2 routers, one paused; before demo day = a long `--repeat` soak run plus a `--strict` run for information. In-process tests do their own lighter checks: every acknowledged write present, no push applied twice.
 - **D7e Flakiness rules:** no sleep-based timing for correctness (wait on real readiness signals); generous timeouts; every new concurrency test runs 5 times in a row before its milestone merges.
 - **D7f CI:** a GitHub Actions workflow runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every push and pull request.
+
+## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
+- **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
+- **Q1 How a router learns the ring (M1 only; live updates are D8):** `MRC.RING` (no arguments) on the coordinator replies with a RESP array `[epoch (integer), vnodes (integer), [members (bulk strings, sorted)]]`. Strictly validated: exactly 3 elements, epoch >= 1, vnodes within bounds (G6), members unique and non-empty UTF-8; anything else is logged and refused. A router fetches the ring BEFORE binding its port, retrying for 10s, then exits 1.
+- **Q2 Router-to-node connections:** a pool per node. One request per connection at a time; a connection returns to the pool only after a complete reply; on any error or cancellation it is dropped, never reused (otherwise a late reply would go to the next request). The pool lock covers only the push/pop, never an `.await`. No request timeouts (Q7) and no retries (D11). Rejected: one shared pipelined connection per node (a stalled moving key would block unrelated keys behind it on the same connection).
+- **G1:** one `cargo fmt` commit first; CI enforces it from then on.
+- **G2:** coordinator default port is `7070` (see D5a).
+- **G3 Ring ranges:** make the ambiguity impossible in the type: `Range::Full` (a single owner owns the whole ring) vs `Range::Span { lo, hi }` meaning `(lo, hi]` with `lo != hi`. Zero-width ranges from equal (tied) tokens are dropped. Ring diff uses `Option` owners so empty rings are representable.
+- **G4:** the D7b/D7c harness lives in `crates/testkit` (dev-dependency only, never in a binary).
+- **G5:** the accept loop moves into `common` and is shared by node, router and coordinator, with per-role logging.
+- **G6:** `--vnodes` must be in `1..=65536`.
+- **G7:** reply decoding limits: nesting depth 8; simple-string/error/integer lines up to 64 KiB.
+- **G8:** keep D1.1's size limits; an LRANGE reply over 1,048,576 items fails through a router (documented in the README; mrc-check caps lists at 300).
+- **G9:** nodes (and routers) take `--advertise host:port`, defaulting to `bind:port`, and required when binding a wildcard address; used for `MRC.INFO` and logs. See Q8 for the M3 rule about a node's ID.
+- **G10:** in M1 a node reports `epoch:0` (no ring yet); the coordinator starts telling nodes about the ring in D8.
+- **G11:** if a router can't reach a node: reply `ERR internal error: storage node unavailable`, no retry, and keep the client connection OPEN.
+- **G12 Key counts for status:** the coordinator aggregates. New `MRC.STATUS` on the coordinator returns epoch, members with key counts (fetched live from each node via `MRC.INFO`, ~1s timeout per node, `?` when silent) and change progress; `cluster-ctl status` makes this one call and needs only the coordinator's address.
+- **G13:** `serde_json` in `cluster-ctl` only, for `--json` (new dependency, approved).
+- **G14:** the coordinator refuses to start without at least one `--node`; duplicate members are refused. Starting from an empty ring is revisited in D12.
+- **G15:** the coordinator answers `PING` and its `MRC.*` commands; everything else is an unknown command.
+- **G16:** `MRC.INFO` includes `pid`; `start-node.sh` checks that the process answering `PING` on the port has the pid it started (`$!`) before printing the address.
+- **G17:** stop scripts check the process name for a pid (e.g. `ps -p <pid> -o comm=`) before killing it; a stale pid file naming another program is reported and skipped.
+- **G18:** `--port` stays required on every binary; the scripts pass the D5a ports.
+- **Builder defaults accepted:** multi-key EXISTS asks owners one after another; accepted sockets get `TCP_NODELAY`; log timestamps at the formatter's microseconds (finer than D6a); a reply taking over 1s logs a warning without being cancelled; `cluster-ctl --coordinator` defaults to `127.0.0.1:7070`.
+- **S13 check approved:** the builder may briefly run the local Redis 8.10.2 in cluster mode on a free port with a temp config file, test `SELECT 1`, `SELECT 5000000000` and `SELECT abc`, then shut it down, and report the exact replies so S13 can be confirmed.
+- **Added during the build (2026-12-03):**
+  - **G5b:** the per-connection loop (read, session rules, reply, protocol errors) also lives in `common`; each process supplies only its answers to data and internal commands, so protocol-error handling exists once.
+  - **G9 placement:** `--advertise` lands for the node in step 10 and for the router in step 14. The coordinator has no `--advertise` (G9 covers nodes and routers only).
+  - **G19 Node at its connection cap:** a router treats a node's exact `ERR max number of clients reached` reply as "node unavailable": the client gets the G11 reply and that pool connection is dropped. The text is one shared constant (`OVER_CAP`). Rejected: passing it through (leaks internal state) and removing the cap.
+  - **MRC.STATUS:** recognized since step 8; its reply is built in step 16 together with `cluster-ctl status` (it had no step because G12 was added after the plan).
+  - **D7e note:** "5 runs in a row" missed a ~1-in-15 port race (steps 9-10). Tests must never find a free port, release it, and reuse it; bind port 0 and read the real port instead.
 
 <!-- Template:
 ## D#: [title]

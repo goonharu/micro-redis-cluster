@@ -28,3 +28,6 @@ SPEC.md
 *.pid
 *.log
 /bench-out/
+
+# mrc-check histories (S21)
+mrc-history-*.jsonl

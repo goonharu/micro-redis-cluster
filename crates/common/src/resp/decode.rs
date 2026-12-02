@@ -214,7 +214,10 @@ mod tests {
         let got = decode_all(b"*0\r\n*-1\r\n*1\r\n$4\r\nPING\r\n").unwrap();
         assert_eq!(got, vec![vec![b("PING")]]);
         // Only empty arrays: no command, no error.
-        assert_eq!(decode_all(b"*0\r\n*-1\r\n").unwrap(), Vec::<Vec<Bytes>>::new());
+        assert_eq!(
+            decode_all(b"*0\r\n*-1\r\n").unwrap(),
+            Vec::<Vec<Bytes>>::new()
+        );
     }
 
     #[test]
@@ -234,14 +237,8 @@ mod tests {
 
     #[test]
     fn non_bulk_element_is_rejected() {
-        assert_eq!(
-            protocol_msg(b"*1\r\n:5\r\n"),
-            "expected '$', got ':'"
-        );
-        assert_eq!(
-            protocol_msg(b"*1\r\n+OK\r\n"),
-            "expected '$', got '+'"
-        );
+        assert_eq!(protocol_msg(b"*1\r\n:5\r\n"), "expected '$', got ':'");
+        assert_eq!(protocol_msg(b"*1\r\n+OK\r\n"), "expected '$', got '+'");
     }
 
     #[test]
@@ -271,15 +268,30 @@ mod tests {
     #[test]
     fn lengths_are_parsed_as_strictly_as_redis_mini2_d3k() {
         // Mini 2 BUG-004: Redis's string2ll allows no leading zeros and no `-0`.
-        for input in [&b"*01\r\n$4\r\nPING\r\n"[..], b"*-0\r\n", b"*00\r\n", b"*-01\r\n"] {
+        for input in [
+            &b"*01\r\n$4\r\nPING\r\n"[..],
+            b"*-0\r\n",
+            b"*00\r\n",
+            b"*-01\r\n",
+        ] {
             assert_eq!(protocol_msg(input), "invalid multibulk length", "{input:?}");
         }
-        for input in [&b"*1\r\n$04\r\nPING\r\n"[..], b"*1\r\n$-0\r\n\r\n", b"*1\r\n$00\r\n\r\n"] {
+        for input in [
+            &b"*1\r\n$04\r\nPING\r\n"[..],
+            b"*1\r\n$-0\r\n\r\n",
+            b"*1\r\n$00\r\n\r\n",
+        ] {
             assert_eq!(protocol_msg(input), "invalid bulk length", "{input:?}");
         }
         // Plain zero and normal values still work.
-        assert_eq!(decode_all(b"*0\r\n*1\r\n$0\r\n\r\n").unwrap(), vec![vec![b("")]]);
-        assert_eq!(decode_all(b"*1\r\n$10\r\n0123456789\r\n").unwrap(), vec![vec![b("0123456789")]]);
+        assert_eq!(
+            decode_all(b"*0\r\n*1\r\n$0\r\n\r\n").unwrap(),
+            vec![vec![b("")]]
+        );
+        assert_eq!(
+            decode_all(b"*1\r\n$10\r\n0123456789\r\n").unwrap(),
+            vec![vec![b("0123456789")]]
+        );
     }
 
     #[test]
@@ -312,10 +324,7 @@ mod tests {
 
     #[test]
     fn missing_crlf_after_bulk_is_rejected() {
-        assert_eq!(
-            protocol_msg(b"*1\r\n$3\r\nabcXY"),
-            "invalid bulk length"
-        );
+        assert_eq!(protocol_msg(b"*1\r\n$3\r\nabcXY"), "invalid bulk length");
     }
 
     #[test]

@@ -24,17 +24,61 @@ const MAX_ECHOED_ARGS_BYTES: usize = 128;
 /// [`parse`] (Mini 2 D1c), so every variant here is well-formed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Command {
-    Get { key: Bytes },
-    Set { key: Bytes, value: Bytes },
+    Get {
+        key: Bytes,
+    },
+    Set {
+        key: Bytes,
+        value: Bytes,
+    },
     /// At least one key; a key listed twice counts twice (as Redis).
-    Exists { keys: Vec<Bytes> },
+    Exists {
+        keys: Vec<Bytes>,
+    },
     /// LPUSH / RPUSH with at least one value.
-    Push { key: Bytes, side: Side, values: Vec<Bytes> },
+    Push {
+        key: Bytes,
+        side: Side,
+        values: Vec<Bytes>,
+    },
     /// LLEN: the length of the list at `key`.
-    Llen { key: Bytes },
+    Llen {
+        key: Bytes,
+    },
     /// LRANGE: elements `start..=stop` of the list at `key`, as given by the
     /// client (negative counts from the end; normalized by the node).
-    Lrange { key: Bytes, start: i64, stop: i64 },
+    Lrange {
+        key: Bytes,
+        start: i64,
+        stop: i64,
+    },
+}
+
+impl Command {
+    /// The command as arguments, name first: what a router sends to a node.
+    /// Parsing them gives the same command back.
+    pub fn into_args(self) -> Vec<Bytes> {
+        let word = |text: &'static str| Bytes::from_static(text.as_bytes());
+        match self {
+            Self::Get { key } => vec![word("GET"), key],
+            Self::Set { key, value } => vec![word("SET"), key, value],
+            Self::Exists { keys } => [vec![word("EXISTS")], keys].concat(),
+            Self::Push { key, side, values } => {
+                let name = match side {
+                    Side::Left => "LPUSH",
+                    Side::Right => "RPUSH",
+                };
+                [vec![word(name), key], values].concat()
+            }
+            Self::Llen { key } => vec![word("LLEN"), key],
+            Self::Lrange { key, start, stop } => vec![
+                word("LRANGE"),
+                key,
+                start.to_string().into(),
+                stop.to_string().into(),
+            ],
+        }
+    }
 }
 
 /// Which end of a list a command works on.
@@ -67,12 +111,17 @@ const TABLE: &[(&str, Parser)] = &[
     }),
     // SET takes no options (spec), so exactly key and value.
     ("SET", |args| match args {
-        [key, value] => Ok(Command::Set { key: key.clone(), value: value.clone() }),
+        [key, value] => Ok(Command::Set {
+            key: key.clone(),
+            value: value.clone(),
+        }),
         _ => Err(Reject::Arity),
     }),
     ("EXISTS", |args| match args {
         [] => Err(Reject::Arity),
-        keys => Ok(Command::Exists { keys: keys.to_vec() }),
+        keys => Ok(Command::Exists {
+            keys: keys.to_vec(),
+        }),
     }),
     ("LPUSH", |args| parse_push(args, Side::Left)),
     ("RPUSH", |args| parse_push(args, Side::Right)),
@@ -93,7 +142,11 @@ fn parse_lrange(args: &[Bytes]) -> Result<Command, Reject> {
     let index = |raw: &Bytes| {
         resp::parse_integer(raw).ok_or_else(|| Reject::Reply(Frame::Error(NOT_AN_INTEGER.into())))
     };
-    Ok(Command::Lrange { key: key.clone(), start: index(start)?, stop: index(stop)? })
+    Ok(Command::Lrange {
+        key: key.clone(),
+        start: index(start)?,
+        stop: index(stop)?,
+    })
 }
 
 /// `LPUSH|RPUSH key value [value ...]`
@@ -169,18 +222,25 @@ mod tests {
     use super::*;
 
     fn args(parts: &[&str]) -> Vec<Bytes> {
-        parts.iter().map(|p| Bytes::copy_from_slice(p.as_bytes())).collect()
+        parts
+            .iter()
+            .map(|p| Bytes::copy_from_slice(p.as_bytes()))
+            .collect()
     }
 
     fn arity_err(name: &str) -> Result<Command, Frame> {
-        Err(Frame::Error(format!("ERR wrong number of arguments for '{name}' command").into()))
+        Err(Frame::Error(
+            format!("ERR wrong number of arguments for '{name}' command").into(),
+        ))
     }
 
     #[test]
     fn parses_get() {
         assert_eq!(
             parse(&args(&["GET", "k"])),
-            Ok(Command::Get { key: Bytes::from_static(b"k") })
+            Ok(Command::Get {
+                key: Bytes::from_static(b"k")
+            })
         );
     }
 
@@ -203,7 +263,9 @@ mod tests {
         );
         assert_eq!(
             parse(&args(&["EXISTS", "a", "b", "a"])),
-            Ok(Command::Exists { keys: args(&["a", "b", "a"]) })
+            Ok(Command::Exists {
+                keys: args(&["a", "b", "a"])
+            })
         );
     }
 
@@ -211,12 +273,46 @@ mod tests {
     fn parses_pushes() {
         assert_eq!(
             parse(&args(&["LPUSH", "k", "a", "b"])),
-            Ok(Command::Push { key: Bytes::from_static(b"k"), side: Side::Left, values: args(&["a", "b"]) })
+            Ok(Command::Push {
+                key: Bytes::from_static(b"k"),
+                side: Side::Left,
+                values: args(&["a", "b"])
+            })
         );
         assert_eq!(
             parse(&args(&["rpush", "k", "a"])),
-            Ok(Command::Push { key: Bytes::from_static(b"k"), side: Side::Right, values: args(&["a"]) })
+            Ok(Command::Push {
+                key: Bytes::from_static(b"k"),
+                side: Side::Right,
+                values: args(&["a"])
+            })
         );
+    }
+
+    #[test]
+    fn into_args_parses_back_to_the_same_command() {
+        for parts in [
+            &["GET", "k"][..],
+            &["SET", "k", "v"],
+            &["SET", "k", ""],
+            &["EXISTS", "a"],
+            &["EXISTS", "a", "b", "a"],
+            &["LPUSH", "k", "a"],
+            &["RPUSH", "k", "a", "b", "a"],
+            &["LLEN", "k"],
+            &["LRANGE", "k", "0", "-1"],
+            &["LRANGE", "k", "-9223372036854775808", "9223372036854775807"],
+        ] {
+            let command = parse(&args(parts)).unwrap();
+            assert_eq!(command.clone().into_args(), args(parts));
+            assert_eq!(parse(&command.clone().into_args()), Ok(command));
+        }
+        let raw = Bytes::from_static(b"\r\n\x00\xff");
+        let command = Command::Set {
+            key: raw.clone(),
+            value: raw,
+        };
+        assert_eq!(parse(&command.clone().into_args()), Ok(command));
     }
 
     #[test]
@@ -231,7 +327,9 @@ mod tests {
     fn parses_llen() {
         assert_eq!(
             parse(&args(&["LLEN", "k"])),
-            Ok(Command::Llen { key: Bytes::from_static(b"k") })
+            Ok(Command::Llen {
+                key: Bytes::from_static(b"k")
+            })
         );
         assert!(parse(&args(&["llen", "k"])).is_ok());
     }
@@ -243,7 +341,11 @@ mod tests {
     }
 
     fn lrange(start: i64, stop: i64) -> Result<Command, Frame> {
-        Ok(Command::Lrange { key: Bytes::from_static(b"k"), start, stop })
+        Ok(Command::Lrange {
+            key: Bytes::from_static(b"k"),
+            start,
+            stop,
+        })
     }
 
     #[test]
@@ -251,7 +353,12 @@ mod tests {
         assert_eq!(parse(&args(&["LRANGE", "k", "0", "-1"])), lrange(0, -1));
         assert_eq!(parse(&args(&["lrange", "k", "-3", "2"])), lrange(-3, 2));
         assert_eq!(
-            parse(&args(&["LRANGE", "k", "-9223372036854775808", "9223372036854775807"])),
+            parse(&args(&[
+                "LRANGE",
+                "k",
+                "-9223372036854775808",
+                "9223372036854775807"
+            ])),
             lrange(i64::MIN, i64::MAX)
         );
     }
@@ -261,7 +368,10 @@ mod tests {
         assert_eq!(parse(&args(&["LRANGE"])), arity_err("lrange"));
         assert_eq!(parse(&args(&["LRANGE", "k"])), arity_err("lrange"));
         assert_eq!(parse(&args(&["LRANGE", "k", "0"])), arity_err("lrange"));
-        assert_eq!(parse(&args(&["LRANGE", "k", "0", "1", "2"])), arity_err("lrange"));
+        assert_eq!(
+            parse(&args(&["LRANGE", "k", "0", "1", "2"])),
+            arity_err("lrange")
+        );
     }
 
     #[test]
@@ -274,9 +384,28 @@ mod tests {
         let not_int = Err(Frame::Error(NOT_AN_INTEGER.into()));
         // As Redis's string2ll (Mini 2 D3k): no spaces, `+`, leading zeros, `-0`
         // or decimals, and it must fit an i64.
-        for bad in ["x", "", "1.5", " 1", "1 ", "+1", "01", "-0", "1e3", "9223372036854775808"] {
-            assert_eq!(parse(&args(&["LRANGE", "k", bad, "0"])), not_int, "start {bad:?}");
-            assert_eq!(parse(&args(&["LRANGE", "k", "0", bad])), not_int, "stop {bad:?}");
+        for bad in [
+            "x",
+            "",
+            "1.5",
+            " 1",
+            "1 ",
+            "+1",
+            "01",
+            "-0",
+            "1e3",
+            "9223372036854775808",
+        ] {
+            assert_eq!(
+                parse(&args(&["LRANGE", "k", bad, "0"])),
+                not_int,
+                "start {bad:?}"
+            );
+            assert_eq!(
+                parse(&args(&["LRANGE", "k", "0", bad])),
+                not_int,
+                "stop {bad:?}"
+            );
         }
     }
 
@@ -299,7 +428,10 @@ mod tests {
 
     #[test]
     fn set_options_are_not_supported() {
-        assert_eq!(parse(&args(&["SET", "k", "v", "EX", "10"])), arity_err("set"));
+        assert_eq!(
+            parse(&args(&["SET", "k", "v", "EX", "10"])),
+            arity_err("set")
+        );
     }
 
     #[test]
@@ -311,7 +443,10 @@ mod tests {
             ))
         );
         // Redis 8: no suffix without args (Mini 2 BUG-005).
-        assert_eq!(parse(&args(&["FOO"])), Err(Frame::Error("ERR unknown command 'FOO'".into())));
+        assert_eq!(
+            parse(&args(&["FOO"])),
+            Err(Frame::Error("ERR unknown command 'FOO'".into()))
+        );
     }
 
     #[test]
@@ -319,11 +454,15 @@ mod tests {
         // Gone from this mini entirely (spec, D1).
         assert_eq!(
             parse(&args(&["BLPOP", "k", "0"])),
-            Err(Frame::Error("ERR unknown command 'BLPOP', with args beginning with: 'k' '0' ".into()))
+            Err(Frame::Error(
+                "ERR unknown command 'BLPOP', with args beginning with: 'k' '0' ".into()
+            ))
         );
         assert_eq!(
             parse(&args(&["brpop", "k", "0"])),
-            Err(Frame::Error("ERR unknown command 'brpop', with args beginning with: 'k' '0' ".into()))
+            Err(Frame::Error(
+                "ERR unknown command 'brpop', with args beginning with: 'k' '0' ".into()
+            ))
         );
     }
 

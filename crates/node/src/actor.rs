@@ -9,7 +9,7 @@
 use mrc_common::command::Command;
 use mrc_common::resp::Frame;
 use tokio::sync::{mpsc, oneshot};
-use tracing::debug;
+use tracing::{Instrument, debug};
 
 use crate::db::Db;
 
@@ -23,7 +23,12 @@ const MAILBOX_CAPACITY: usize = 1024;
 #[derive(Debug)]
 pub enum Request {
     /// A client's data command; the reply goes back on `reply`.
-    Client { command: Command, reply: oneshot::Sender<Frame> },
+    Client {
+        command: Command,
+        reply: oneshot::Sender<Frame>,
+    },
+    /// How many keys the node holds, for `MRC.INFO` (D6d).
+    KeyCount { reply: oneshot::Sender<usize> },
 }
 
 /// Handle to the node's actor. Cloning is cheap; every connection holds one.
@@ -33,7 +38,7 @@ pub type NodeHandle = mpsc::Sender<Request>;
 /// actor stops when every handle has been dropped.
 pub fn spawn() -> NodeHandle {
     let (tx, rx) = mpsc::channel(MAILBOX_CAPACITY);
-    tokio::spawn(run(rx, Db::new()));
+    tokio::spawn(run(rx, Db::new()).in_current_span());
     tx
 }
 
@@ -57,6 +62,11 @@ fn handle(db: &mut Db, request: Request) {
                 debug!("client gone before its reply was sent");
             }
         }
+        Request::KeyCount { reply } => {
+            if reply.send(db.key_count()).is_err() {
+                debug!("client gone before its reply was sent");
+            }
+        }
     }
 }
 
@@ -69,9 +79,18 @@ pub async fn call(node: &NodeHandle, command: Command) -> Option<Frame> {
     answer.await.ok()
 }
 
+/// How many keys the node holds. `None` means the actor is gone, as for
+/// [`call`].
+pub async fn key_count(node: &NodeHandle) -> Option<usize> {
+    let (reply, answer) = oneshot::channel();
+    node.send(Request::KeyCount { reply }).await.ok()?;
+    answer.await.ok()
+}
+
 #[cfg(test)]
 mod tests {
     use bytes::Bytes;
+    use mrc_common::command::Side;
 
     use super::*;
 
@@ -80,7 +99,10 @@ mod tests {
     }
 
     fn set(key: &str, value: &str) -> Command {
-        Command::Set { key: b(key), value: b(value) }
+        Command::Set {
+            key: b(key),
+            value: b(value),
+        }
     }
 
     fn get(key: &str) -> Command {
@@ -90,7 +112,10 @@ mod tests {
     #[tokio::test]
     async fn actor_executes_commands_in_order() {
         let node = spawn();
-        assert_eq!(call(&node, set("k", "v")).await, Some(Frame::Simple("OK".into())));
+        assert_eq!(
+            call(&node, set("k", "v")).await,
+            Some(Frame::Simple("OK".into()))
+        );
         assert_eq!(call(&node, get("k")).await, Some(Frame::Bulk(b("v"))));
     }
 
@@ -127,7 +152,12 @@ mod tests {
         let node = spawn();
         let (reply, answer) = oneshot::channel();
         drop(answer); // the client left before the reply
-        node.send(Request::Client { command: set("k", "v"), reply }).await.unwrap();
+        node.send(Request::Client {
+            command: set("k", "v"),
+            reply,
+        })
+        .await
+        .unwrap();
         assert_eq!(call(&node, get("k")).await, Some(Frame::Bulk(b("v"))));
     }
 
@@ -136,5 +166,23 @@ mod tests {
         let (tx, rx) = mpsc::channel::<Request>(1);
         drop(rx);
         assert_eq!(call(&tx, get("k")).await, None);
+        assert_eq!(key_count(&tx).await, None);
+    }
+
+    #[tokio::test]
+    async fn key_count_counts_keys_not_writes_or_list_items() {
+        let node = spawn();
+        assert_eq!(key_count(&node).await, Some(0));
+        call(&node, set("k", "v")).await;
+        call(&node, set("k", "w")).await;
+        let push = Command::Push {
+            key: b("l"),
+            side: Side::Right,
+            values: vec![b("a"), b("b")],
+        };
+        call(&node, push).await;
+        // Reading a missing key does not create it.
+        call(&node, get("nope")).await;
+        assert_eq!(key_count(&node).await, Some(2));
     }
 }

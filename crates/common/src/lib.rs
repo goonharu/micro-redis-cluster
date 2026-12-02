@@ -1,5 +1,14 @@
 //! Code shared by every Micro-Redis Cluster process (D2).
 
+pub mod advertise;
+pub mod client;
 pub mod command;
+pub mod connection;
+pub mod info;
+pub mod logging;
 pub mod resp;
+pub mod ring;
+pub mod ring_info;
+pub mod server;
 pub mod session;
+pub mod status;
