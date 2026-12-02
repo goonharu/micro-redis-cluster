@@ -4,8 +4,8 @@ Source of truth for the builder. Only Goon (via the architect chat) edits this f
 
 ## Progress
 - Decisions: 3 / 13 decided
-- Phase: 1 (design), Round 1 done, Round 2 next
-- Last updated: 2026-12-01
+- Phase: M0 merged (4fbbedb); Round 2 (D4-D7) in design, blocks M1
+- Last updated: 2026-12-02
 
 Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 
@@ -31,7 +31,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 ### Milestones
 | M  | Goal                                                                      | Spec pace | Needs    | Status |
 |----|---------------------------------------------------------------------------|-----------|----------|--------|
-| M0 | Scaffold: layout, strip Mini 2 extras, add LRANGE/LLEN/EXISTS, node tests | -         | D1-D3    | ⚪     |
+| M0 | Scaffold: layout, strip Mini 2 extras, add LRANGE/LLEN/EXISTS, node tests | -         | D1-D3    | ✅     |
 | M1 | Static cluster: fixed ring, routers route, cluster-ctl status, start script | Day 2   | D4-D7    | ⚪     |
 | M2 | Migration plan written: messages, order, single-key sequence, proof sketch | Day 3    | D8-D12   | ⚪     |
 | M3 | Live add-node / remove-node with epochs + refusals; checker, 1 router     | Day 6     | M2       | ⚪     |
@@ -41,7 +41,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 
 ### Open questions (for Goon)
 - Q1: Demo date / deadline?
-- Q2: Tools repo URL + access (reference micro-redis client, mrc-check)?
+- Q2: ✅ resolved 2026-12-02: https://github.com/cs-muic/goms-2026-t1-tools, cloned at `../goms-2026-t1-tools` (READ-ONLY).
 - Q3: Demo-day helper?
 - Q4 (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
 - Q5 (-> M2): Where does the written migration plan live? Proposal: docs/MIGRATION.md (builder writes it), README summarizes and links.
@@ -66,6 +66,16 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - S13 (🟡 to verify): SELECT with any index other than 0 returns the Redis Cluster reply. Candidate text:
   `ERR SELECT is not allowed in cluster mode` (confirm the exact string against real Redis in cluster mode before M0).
 
+### Checker facts (from ../goms-2026-t1-tools/mrc-check/README.md)
+- S14: Workload uses only PING, SET, GET, RPUSH, `LRANGE key 0 -1`, LLEN. Default 16 clients, one TCP connection each, spread round-robin across routers; 2000 req/s total; 100 string keys + 50 list keys.
+- S15: Every written value is unique (`c<client>-<seq>`). A push applied twice is a REQUIRED failure ("duplicate list item"), so a push must never be applied twice.
+- S16: `--op-timeout` default 30s: a request with no reply by then is a failure. `--max-failed-ops` default 0: a single error reply or timeout fails the run. Every stall must stay well under 30s.
+- S17: Default schedule (with node commands + router pid): `sleep:5,stop,add,sleep:2,cont,sleep:5,remove,sleep:5`. The node is added WHILE a router is paused; add-node blocks until migration is done, so the paused router resumes after the migration with an old ring and requests in hand.
+- S18: A bare `remove` removes the oldest member (initial `--node`s first), never the last one. Optional `--stop-node CMD` runs after a successful remove with `MRC_NODE_ADDR` set.
+- S19: `--ctl CMD add-node|remove-node <addr>` must exit 0 once the change has finished; non-zero or no exit within `--ctl-timeout` (300s) fails the run. Exit codes of mrc-check: 0 PASS, 1 FAIL, 2 setup error.
+- S20: After the workload, every router reads every key once more (final reads); lost writes are judged on those. Demo day runs with `--schedule ""` while Goon runs cluster-ctl by hand.
+- S21: History is written to `mrc-history-<run id>.jsonl` in the current folder (gitignore it); `mrc-check check FILE` re-analyzes a saved history.
+
 ## Decisions
 
 ## D1: Starting code base
@@ -81,6 +91,17 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - Add: LRANGE, LLEN, multi-key EXISTS (a repeated key counts each time). Behavior and error strings per the official Redis command reference.
   - Keep Mini 2's RESP size limits and no-panic guarantees.
   - Reference client: use it only after its API is confirmed (blocked on Q2, tools repo access). If access isn't available by the start of M1, fall back to a small client of our own in `crates/common` (option A) and record it here as a revision.
+
+### D1.1: Internal client (revision of D1, decided 2026-12-02)
+- **Status:** decided. Revises D1's "reference client" part; the rest of D1 stands.
+- **Finding:** the reference `micro_redis::Client` is ~40 lines (`connect(addr)`, `command([...]) -> io::Result<Frame>`, one request at a time), but it depends on the reference's own `resp.rs`/`connection.rs`, a second RESP implementation. Our Mini 2 codec decodes requests only.
+- **Options considered:** a) copy the reference client + its resp/connection · b) add reply decoding to our own codec and write a small client with the reference's API shape · c) the `redis` crate
+- **Chosen:** b
+- **Why:** one RESP implementation in the repo (one set of size limits and no-panic guarantees, all owned by Goon); the reference client is small enough that copying its design gets almost everything; no big new dependency.
+- **Builder notes:**
+  - Extend `crates/common/src/resp/` with reply decoding (simple string, error, integer, bulk incl. null, array incl. nested), with the same size limits and no-panic rules as request decoding, plus unit tests.
+  - Add `crates/common/src/client.rs`: `Client::connect(addr)` and `Client::command(args) -> io::Result<Frame>`, one request at a time, `TCP_NODELAY` on. An error reply is `Ok(Frame::Error(..))`; `Err` means the connection failed.
+  - Do not copy code from the reference; borrowing its API shape is fine. This lands in M1.
 
 ## D2: Repo layout
 - **Status:** decided (2026-12-01)
