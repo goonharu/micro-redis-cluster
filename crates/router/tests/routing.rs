@@ -15,10 +15,14 @@ use mrc_common::ring_info::RingInfo;
 use mrc_node::server::{self, ServerConfig};
 use mrc_router::routing::{NODE_UNAVAILABLE, Router};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{TcpListener, TcpSocket};
+use tokio::net::TcpListener;
 use tokio::time::timeout;
 
 const VNODES: u32 = 100;
+/// Refuses connections at once: no test can be given this port, and nothing
+/// listens on it. (A port that is bound but not listening is not refused on
+/// macOS; connecting to it times out after about 8s.)
+const REFUSING: &str = "127.0.0.1:1";
 const WRONGTYPE: &str = "WRONGTYPE Operation against a key holding the wrong kind of value";
 
 async fn within<T>(future: impl Future<Output = T>) -> T {
@@ -163,10 +167,7 @@ async fn a_nodes_own_errors_reach_the_client() {
 
 #[tokio::test]
 async fn only_an_unreachable_nodes_keys_fail_g11() {
-    // Bound but not listening: refuses connections.
-    let socket = TcpSocket::new_v4().unwrap();
-    socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-    let dead = socket.local_addr().unwrap().to_string();
+    let dead = REFUSING.to_string();
     let live = start_node().await;
     let addrs = [live.clone(), dead.clone()];
     let router = router(&addrs);

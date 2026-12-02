@@ -101,12 +101,16 @@ mod tests {
     use std::sync::Arc;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpSocket, TcpStream};
+    use tokio::net::{TcpListener, TcpStream};
     use tokio::task::JoinHandle;
 
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(10);
+    /// Refuses connections at once: no test can be given this port, and nothing
+    /// listens on it. (A port that is bound but not listening is not refused on
+    /// macOS; connecting to it times out after about 8s.)
+    const REFUSING: &str = "127.0.0.1:1";
 
     /// A fake node the test plays by hand, and a pool for it.
     async fn setup() -> (TcpListener, Arc<NodePool>) {
@@ -267,11 +271,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_node_is_unavailable() {
-        // Bound but not listening: refuses connections.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = socket.local_addr().unwrap().to_string();
-        let pool = Arc::new(NodePool::new(addr.into()));
+        let pool = Arc::new(NodePool::new(REFUSING.into()));
         assert_eq!(result(get(&pool, "a")).await, Err(Unavailable));
     }
 

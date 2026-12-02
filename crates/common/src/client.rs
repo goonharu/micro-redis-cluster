@@ -122,13 +122,17 @@ mod tests {
     use std::time::Duration;
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    use tokio::net::{TcpListener, TcpSocket};
+    use tokio::net::TcpListener;
     use tokio::time::timeout;
 
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(5);
     const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
+    /// Refuses connections at once: no test can be given this port, and nothing
+    /// listens on it. (A port that is bound but not listening is not refused on
+    /// macOS; connecting to it times out after about 8s.)
+    const REFUSING: &str = "127.0.0.1:1";
 
     /// A connected client and the server's end of its connection.
     async fn pair() -> (Client, TcpStream) {
@@ -225,12 +229,7 @@ mod tests {
 
     #[tokio::test]
     async fn connecting_to_a_closed_port_fails() {
-        // Bound but not listening: refuses connections, and nobody else can
-        // take the port meanwhile.
-        let socket = TcpSocket::new_v4().unwrap();
-        socket.bind("127.0.0.1:0".parse().unwrap()).unwrap();
-        let addr = socket.local_addr().unwrap();
-        assert!(Client::connect(addr).await.is_err());
+        assert!(Client::connect(REFUSING).await.is_err());
     }
 
     #[tokio::test]
