@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 5 / 13 decided
+- Decisions: 6 / 13 decided
 - Phase: M0 merged (4fbbedb); Round 2 (D4-D7) in design, blocks M1
 - Last updated: 2026-12-02
 
@@ -17,7 +17,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D3  | Internal protocol (RESP commands / tarpc / custom)     | 1 Foundations   | ✅     | M1        |
 | D4  | Virtual node placement on the ring                     | 2 Static cluster| ✅     | M1        |
 | D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ✅     | M1        |
-| D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ⚪     | M1        |
+| D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ✅     | M1        |
 | D7  | Testing strategy                                       | 2 Static cluster| ⚪     | M1        |
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ⚪     | M3        |
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ⚪     | M3        |
@@ -130,7 +130,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **No-lost-write / ownership impact:** none by itself. How data commands carry the router's epoch is decided in D9.
 - **Builder notes:**
   - Internal commands use the `MRC.` prefix and speak RESP2 on the same port as data commands. The coordinator also speaks RESP2; `cluster-ctl` talks RESP2 to it.
-  - Routers must never forward `MRC.*` commands from clients. A client sending one gets the standard Redis unknown-command error.
+  - Routers must never forward `MRC.*` commands from clients. A client sending one gets the standard Redis unknown-command error, with ONE exception (D6d): a router answers `MRC.INFO` itself, about itself.
   - The exact command set is defined in D8-D12. The ring/membership encoding is defined in D4/D8.
   - Validate every internal reply strictly; a malformed internal message is a bug to log, never a panic.
 
@@ -165,6 +165,19 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - `check.sh`: runs mrc-check (built from `../goms-2026-t1-tools`) with our exact flags; extra arguments are passed through (e.g. `--schedule ""`, `--duration`).
 - **D5f Initial members (static cluster, M1):** the coordinator accepts repeated `--node <addr>` flags as the initial members at epoch 1 (same idea as `mrc-check --node`). `add-node` / `remove-node` arrive in M3.
 - **Builder notes:** scripts are POSIX `sh`/bash that run on macOS (BSD userland: no GNU-only flags), fail fast (`set -eu`), and print clear errors. Add `mrc-history-*.jsonl` to `.gitignore` (S21).
+
+## D6: Logging and `cluster-ctl status` output
+- **Status:** decided (2026-12-02)
+- **Why:** this is what Goon reads while debugging timing bugs and what graders see on demo day: calm by default, the full story on demand, and every process able to say which epoch it's on.
+- **D6a Log format:** human-readable `tracing` text with structured fields (not JSON). Every process tags its lines with its role and address (e.g. a span `router{addr=127.0.0.1:6380}`), and every line has a UTC timestamp with millisecond precision, so logs from different processes can be lined up.
+- **D6b Levels:**
+  - `info` (default): startup and listening address; a new epoch/ring installed; each membership change starting and finishing; each migration phase change.
+  - `debug` (`RUST_LOG=debug`): each refusal a node sends; each router retry and catch-up; per-range copy progress; per-connection detail.
+  - `warn`: a retry loop running long, any stall over ~1s, a node not answering.
+  - Never log full values; keys may be logged at debug.
+- **D6c `cluster-ctl status`:** a human-readable table by default, plus `--json` with the same data. Shows the current epoch, every member node with its key count, and the progress of any change underway. Key counts are fetched live from each node at `status` time; a node that doesn't answer within ~1s shows `?` instead of failing the whole command. The progress line's exact content depends on D12; leave a clearly marked placeholder until then.
+- **D6d `MRC.INFO` on every process:** node, router and coordinator each answer `MRC.INFO` with Redis-INFO-style `key:value` lines (bulk string): at least `role`, `addr`, `epoch`, and for nodes `keys`. A router answers `MRC.INFO` itself, about itself; every other `MRC.*` sent by a client to a router is still an unknown command (D3).
+- **Builder notes:** `crates/common/src/session.rs` currently treats every `MRC.*` as unknown (correct for M0). From M1 it must know which role it runs in: routers answer `MRC.INFO` locally and reject all other `MRC.*`; nodes and the coordinator accept their internal `MRC.*` commands. Update the M0 test that expects `MRC.INFO` to be unknown accordingly, and add a test that a router rejects every other `MRC.*`.
 
 <!-- Template:
 ## D#: [title]
