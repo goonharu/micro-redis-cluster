@@ -1,15 +1,18 @@
-//! RESP2 codec (Mini 2 D3): a `tokio_util::codec` Decoder + Encoder pair.
+//! RESP2 codecs (Mini 2 D3), as `tokio_util::codec` decoders and encoders.
 //!
 //! - Decoder `Item = Vec<Bytes>`: a client command as its arguments (Mini 2 D3f).
 //! - Encoder `Item = Frame`: any RESP2 reply (Mini 2 D3f).
+//! - [`ReplyCodec`] decodes replies, for our own internal client (D1.1).
 
 mod decode;
 mod encode;
 mod error;
 mod frame;
+mod reply;
 
 pub use error::CodecError;
 pub use frame::Frame;
+pub use reply::ReplyCodec;
 
 /// Maximum size of one bulk string: 512 MB (Mini 2 D3c).
 pub const MAX_BULK_LEN: usize = 512 * 1024 * 1024;
