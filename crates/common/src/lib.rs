@@ -11,3 +11,4 @@ pub mod ring;
 pub mod ring_info;
 pub mod server;
 pub mod session;
+pub mod status;

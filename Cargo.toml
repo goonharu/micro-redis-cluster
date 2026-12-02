@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 # Crates join in the milestone that needs them (D2, M0 plan gap 2):
-# cluster-ctl and bench come later.
-members = ["crates/common", "crates/coordinator", "crates/node", "crates/router", "crates/testkit"]
+# bench comes later.
+members = ["crates/cluster-ctl", "crates/common", "crates/coordinator", "crates/node", "crates/router", "crates/testkit"]
 
 [workspace.package]
 version = "0.1.0"
@@ -10,15 +10,18 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
-# Shared versions (D2): the same crates and versions as Mini 2, plus xxhash-rust (D4).
+# Shared versions (D2): the same crates and versions as Mini 2, plus xxhash-rust (D4)
+# and serde_json (M1 G13, cluster-ctl only).
 [workspace.dependencies]
 mrc-common = { path = "crates/common" }
 mrc-coordinator = { path = "crates/coordinator" }
 mrc-node = { path = "crates/node" }
 mrc-router = { path = "crates/router" }
+mrc-testkit = { path = "crates/testkit" }
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }
 futures-util = { version = "0.3.34", features = ["sink"] }
+serde_json = "1.0.154"
 thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 tokio-util = { version = "0.7.20", features = ["codec"] }
