@@ -4,8 +4,8 @@ Source of truth for the builder. Only Goon (via the architect chat) edits this f
 
 ## Progress
 - Decisions: 7 / 13 decided
-- Phase: M0 merged (4fbbedb); Round 2 done, M1 unblocked; Round 3 (D8-D12) next
-- Last updated: 2026-12-02
+- Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) next, blocks M2/M3
+- Last updated: 2026-12-03
 
 Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 
@@ -32,7 +32,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 | M  | Goal                                                                      | Spec pace | Needs    | Status |
 |----|---------------------------------------------------------------------------|-----------|----------|--------|
 | M0 | Scaffold: layout, strip Mini 2 extras, add LRANGE/LLEN/EXISTS, node tests | -         | D1-D3    | ✅     |
-| M1 | Static cluster: fixed ring, routers route, cluster-ctl status, start script | Day 2   | D4-D7    | ⚪     |
+| M1 | Static cluster: fixed ring, routers route, cluster-ctl status, start script | Day 2   | D4-D7    | ✅     |
 | M2 | Migration plan written: messages, order, single-key sequence, proof sketch | Day 3    | D8-D12   | ⚪     |
 | M3 | Live add-node / remove-node with epochs + refusals; checker, 1 router     | Day 6     | M2       | ⚪     |
 | M4 | Several routers, one paused; checker passes                               | Day 7     | M3       | ⚪     |
@@ -50,6 +50,9 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
   timeout or reconnect, and pushes can't have a client-facing timeout. Decide the exact rule in D11.
 - Q8 (-> D8/D9, from M1-G9): a node's ID for ownership checks must equal the exact string given to `add-node` (D4). D8 should have the coordinator tell each node its ID; the node warns if it differs from `--advertise`.
+- Q9 (-> D11, from M1 step 15): if CONNECTING to a node fails, the command was certainly never sent, so retrying is safe even for pushes. Builder's option A chosen: decide the exact rule in D11; until then M1 behaves as G11 (error, no retry).
+- Q10 (-> D8/D11, from the M1 review): the router holds a fixed `Arc<Router>` {epoch, ring, pools}. In M3 the ring changes while requests are in flight: the router must swap {epoch, ring, pools} as ONE unit, let in-flight requests finish on the view they started with, and retire the pools of removed nodes.
+- Q11 (-> D9/D11, from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
 
 ## Spec facts (from SPEC.md, not up for decision)
 - S1: Only database 0. SELECT 0 succeeds; any other index is an error.
