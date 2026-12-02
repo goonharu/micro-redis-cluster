@@ -3,6 +3,7 @@
 pub mod advertise;
 pub mod client;
 pub mod command;
+pub mod connection;
 pub mod info;
 pub mod logging;
 pub mod resp;

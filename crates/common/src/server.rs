@@ -3,6 +3,7 @@
 //! clients. What a connection does is up to the caller.
 
 use std::future::Future;
+use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -40,6 +41,22 @@ static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
 
 fn next_connection_id() -> u64 {
     NEXT_CONNECTION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Listen on `bind:port`, or say readably why not (Mini 2 D4g).
+pub async fn bind(bind: &str, port: u16) -> Result<TcpListener, String> {
+    TcpListener::bind((bind, port)).await.map_err(|err| {
+        let addr = format!("{bind}:{port}");
+        if err.kind() == io::ErrorKind::AddrInUse {
+            format!(
+                "cannot listen on {addr}: address already in use (another process, \
+                 perhaps another part of the cluster or a real Redis, has this \
+                 port); pick another with --port"
+            )
+        } else {
+            format!("cannot listen on {addr}: {err}")
+        }
+    })
 }
 
 /// Run the accept loop on `listener`, serving each connection with

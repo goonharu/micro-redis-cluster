@@ -1,15 +1,13 @@
 //! `mrc-node`: a Micro-Redis Cluster storage node.
 
-use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
 use mrc_common::advertise;
 use mrc_common::logging;
-use mrc_common::server::log_listening;
+use mrc_common::server::{bind, log_listening};
 use mrc_common::session::Role;
 use mrc_node::server::{self, ServerConfig};
-use tokio::net::TcpListener;
 use tracing::{Instrument, error};
 
 /// A Micro-Redis Cluster storage node (RESP2).
@@ -48,10 +46,10 @@ async fn serve(args: Args, addr: &str) -> ExitCode {
         );
         return ExitCode::FAILURE;
     }
-    let listener = match TcpListener::bind((args.bind.as_str(), args.port)).await {
+    let listener = match bind(&args.bind, args.port).await {
         Ok(listener) => listener,
         Err(err) => {
-            error!("{}", bind_error(&args, &err));
+            error!("{err}");
             return ExitCode::FAILURE;
         }
     };
@@ -59,18 +57,4 @@ async fn serve(args: Args, addr: &str) -> ExitCode {
     // Ctrl+C kills the process immediately (Mini 2 D4e); no shutdown path needed.
     server::run(listener, addr, ServerConfig::default()).await;
     ExitCode::SUCCESS
-}
-
-/// A readable reason the node cannot start (Mini 2 D4g).
-fn bind_error(args: &Args, err: &io::Error) -> String {
-    let addr = format!("{}:{}", args.bind, args.port);
-    if err.kind() == io::ErrorKind::AddrInUse {
-        format!(
-            "cannot listen on {addr}: address already in use (another process, \
-             perhaps a router, another node or a real Redis, has this port); \
-             pick another with --port"
-        )
-    } else {
-        format!("cannot listen on {addr}: {err}")
-    }
 }

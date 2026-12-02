@@ -10,9 +10,7 @@ publish.workspace = true
 mrc-common.workspace = true
 bytes.workspace = true
 clap.workspace = true
-futures-util.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
 tracing.workspace = true
 
 [lints]

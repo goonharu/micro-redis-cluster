@@ -238,10 +238,8 @@ version = "0.1.0"
 dependencies = [
  "bytes",
  "clap",
- "futures-util",
  "mrc-common",
  "tokio",
- "tokio-util",
  "tracing",
 ]
 
