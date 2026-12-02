@@ -1,6 +1,6 @@
 [package]
 name = "mrc-common"
-description = "Code shared by every Micro-Redis Cluster process: RESP2 codec and command parsing."
+description = "Code shared by every Micro-Redis Cluster process: RESP2 codecs, internal client and command parsing."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,7 +8,9 @@ publish.workspace = true
 
 [dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 thiserror.workspace = true
+tokio.workspace = true
 tokio-util.workspace = true
 
 [lints]

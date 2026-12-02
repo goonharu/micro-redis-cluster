@@ -223,7 +223,9 @@ name = "mrc-common"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "futures-util",
  "thiserror",
+ "tokio",
  "tokio-util",
 ]
 
