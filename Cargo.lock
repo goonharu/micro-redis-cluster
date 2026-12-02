@@ -233,6 +233,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "mrc-coordinator"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "mrc-common",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "mrc-node"
 version = "0.1.0"
 dependencies = [
