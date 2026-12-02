@@ -17,6 +17,7 @@ for process in coordinator-$COORDINATOR \
 done
 
 cargo build --release
+keep_logs
 
 # If anything fails to start, stop what this run started.
 started=""
@@ -58,7 +59,8 @@ done
 
 cat <<EOF
 
-The cluster is running. Logs and pid files are in run/.
+The cluster is running. Logs and pid files are in run/
+(the previous run's logs in run/prev/).
   Talk to it:  redis-cli -h $MRC_HOST -p 6379     (or -p 6380)
   Status:      ./target/release/cluster-ctl --coordinator $MRC_HOST:$COORDINATOR status
   Stop it:     ./scripts/stop-cluster.sh

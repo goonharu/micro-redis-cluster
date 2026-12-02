@@ -81,6 +81,27 @@ start() {
     wait_ready "$PID" "mrc-$role" "$port"
 }
 
+# keep_logs: move the logs in run/ to run/prev/, in place of the ones there, so
+# a new run never overwrites the last one's. A running process keeps its log.
+keep_logs() {
+    local log name moved=0
+    for log in run/*.log; do
+        [ -e "$log" ] || continue
+        name=$(basename "$log" .log) # e.g. node-7101
+        if [ -f "run/$name.pid" ] &&
+            is_running "$(cat "run/$name.pid")" "mrc-${name%-*}"; then
+            continue
+        fi
+        # Clear the older logs only once there is something to replace them.
+        if [ "$moved" -eq 0 ]; then
+            mkdir -p run/prev
+            rm -f run/prev/*.log
+            moved=1
+        fi
+        mv "$log" run/prev/
+    done
+}
+
 # stop_pid_file FILE: stop the process a pid file names, if it is really ours
 # (M1 G17), and remove the file. Returns 1 if the process would not stop.
 stop_pid_file() {
