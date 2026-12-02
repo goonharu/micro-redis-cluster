@@ -123,7 +123,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **D2.1 Command parsing lives in `common`.** The command table, arity checks, error strings and PING/SELECT handling go in `crates/common`, so the router (M1) and the node share one parser and can never disagree. Extends D2's `common` list.
 - **D2.2 Crates are added per milestone.** M0 has only `common` and `node`; router, coordinator, cluster-ctl and bench are created in the milestone that needs them. No empty stub binaries.
 - **D2.3 Node `--port` is required** (no default) until D5 decides ports. Mini 2's 6379 would clash with the router port in the spec's example.
-- **D2.4 SELECT semantics (clarifies S1):** `SELECT 0` returns `+OK` at any point in a session (Redis Cluster behavior); Mini 2's "SELECT only as the first command" window is removed. Any other index is an error whose exact text stays `TODO(S13)` until S13 is confirmed.
+- **D2.4 SELECT semantics (clarifies S1):** `SELECT 0` returns `+OK` at any point in a session (Redis Cluster behavior); Mini 2's "SELECT only as the first command" window is removed. Any other index is an error; the exact checks and texts are in S13 (confirmed 2026-12-02).
 - **D2.5 Package names:** `mrc-common` and `mrc-node` (folders `crates/common`, `crates/node`), version 0.1.0.
 - **Builder note (actor):** the node actor's mailbox message is an enum from day one (e.g. `Request::Client(Command, reply)`), so M3 can add internal requests (ownership checks, epoch updates, migration) as new variants without rewriting the actor.
 
@@ -218,6 +218,12 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **G18:** `--port` stays required on every binary; the scripts pass the D5a ports.
 - **Builder defaults accepted:** multi-key EXISTS asks owners one after another; accepted sockets get `TCP_NODELAY`; log timestamps at the formatter's microseconds (finer than D6a); a reply taking over 1s logs a warning without being cancelled; `cluster-ctl --coordinator` defaults to `127.0.0.1:7070`.
 - **S13 check approved:** the builder may briefly run the local Redis 8.10.2 in cluster mode on a free port with a temp config file, test `SELECT 1`, `SELECT 5000000000` and `SELECT abc`, then shut it down, and report the exact replies so S13 can be confirmed.
+- **Added during the build (2026-12-03):**
+  - **G5b:** the per-connection loop (read, session rules, reply, protocol errors) also lives in `common`; each process supplies only its answers to data and internal commands, so protocol-error handling exists once.
+  - **G9 placement:** `--advertise` lands for the node in step 10 and for the router in step 14. The coordinator has no `--advertise` (G9 covers nodes and routers only).
+  - **G19 Node at its connection cap:** a router treats a node's exact `ERR max number of clients reached` reply as "node unavailable": the client gets the G11 reply and that pool connection is dropped. The text is one shared constant (`OVER_CAP`). Rejected: passing it through (leaks internal state) and removing the cap.
+  - **MRC.STATUS:** recognized since step 8; its reply is built in step 16 together with `cluster-ctl status` (it had no step because G12 was added after the plan).
+  - **D7e note:** "5 runs in a row" missed a ~1-in-15 port race (steps 9-10). Tests must never find a free port, release it, and reuse it; bind port 0 and read the real port instead.
 
 <!-- Template:
 ## D#: [title]
