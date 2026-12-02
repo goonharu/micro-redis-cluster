@@ -64,8 +64,12 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - S10: One membership change at a time; others may be queued or rejected.
 - S11: Failure model: no crashes, slow network, routers may be paused (SIGSTOP).
 - S12: Out of scope: replication, persistence, crash recovery, BLPOP/BRPOP, multiple DBs, pipelining.
-- S13 (🟡 to verify): SELECT with any index other than 0 returns the Redis Cluster reply. Candidate text:
-  `ERR SELECT is not allowed in cluster mode` (confirm the exact string against real Redis in cluster mode before M0).
+- S13 (✅ confirmed 2026-12-02 against Redis 8.10.2 in cluster mode): SELECT is checked in this order, byte for byte:
+  1. wrong arity -> the standard arity error;
+  2. not an integer, or beyond the 64-bit range (e.g. `abc`, `9223372036854775808`) -> `ERR value is not an integer or out of range`;
+  3. an integer outside the 32-bit range (e.g. `5000000000`, `2147483648`, `-2147483649`) -> `ERR value is out of range, value must between -2147483648 and 2147483647` (Redis's own wording, including the missing "be");
+  4. `0` -> `+OK`; any other 32-bit integer (e.g. `1`, `2147483647`, `-1`) -> `ERR SELECT is not allowed in cluster mode`.
+  Tests cover the boundaries `2147483647`, `2147483648`, `-2147483648`, `-2147483649` and the 64-bit extremes. The M0 tests that asserted the cluster-mode error for 64-bit extremes are wrong and must be fixed (separate fix commit before M1 step 8).
 
 ### Checker facts (from ../goms-2026-t1-tools/mrc-check/README.md)
 - S14: Workload uses only PING, SET, GET, RPUSH, `LRANGE key 0 -1`, LLEN. Default 16 clients, one TCP connection each, spread round-robin across routers; 2000 req/s total; 100 string keys + 50 list keys.
