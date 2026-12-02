@@ -2,7 +2,9 @@
 
 pub mod client;
 pub mod command;
+pub mod logging;
 pub mod resp;
 pub mod ring;
 pub mod ring_info;
+pub mod server;
 pub mod session;

@@ -4,10 +4,12 @@ use std::io;
 use std::process::ExitCode;
 
 use clap::Parser;
+use mrc_common::logging;
+use mrc_common::server::log_listening;
+use mrc_common::session::Role;
 use mrc_node::server::{self, ServerConfig};
 use tokio::net::TcpListener;
-use tracing::error;
-use tracing_subscriber::EnvFilter;
+use tracing::{Instrument, error};
 
 /// A Micro-Redis Cluster storage node (RESP2).
 #[derive(Debug, Parser)]
@@ -25,14 +27,13 @@ struct Args {
 #[tokio::main]
 async fn main() -> ExitCode {
     let args = Args::parse();
+    logging::init();
+    let span = logging::role_span(Role::Node, &format!("{}:{}", args.bind, args.port));
+    serve(args).instrument(span).await
+}
 
-    // Quiet by default; `RUST_LOG=debug` for per-connection detail (Mini 2 D7b).
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .init();
-
+/// Bind and serve. Returns only if the node cannot start.
+async fn serve(args: Args) -> ExitCode {
     let listener = match TcpListener::bind((args.bind.as_str(), args.port)).await {
         Ok(listener) => listener,
         Err(err) => {
@@ -40,7 +41,7 @@ async fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    server::log_listening(&listener);
+    log_listening(&listener);
     // Ctrl+C kills the process immediately (Mini 2 D4e); no shutdown path needed.
     server::run(listener, ServerConfig::default()).await;
     ExitCode::SUCCESS

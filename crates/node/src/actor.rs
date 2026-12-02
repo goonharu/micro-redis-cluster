@@ -9,7 +9,7 @@
 use mrc_common::command::Command;
 use mrc_common::resp::Frame;
 use tokio::sync::{mpsc, oneshot};
-use tracing::debug;
+use tracing::{Instrument, debug};
 
 use crate::db::Db;
 
@@ -36,7 +36,7 @@ pub type NodeHandle = mpsc::Sender<Request>;
 /// actor stops when every handle has been dropped.
 pub fn spawn() -> NodeHandle {
     let (tx, rx) = mpsc::channel(MAILBOX_CAPACITY);
-    tokio::spawn(run(rx, Db::new()));
+    tokio::spawn(run(rx, Db::new()).in_current_span());
     tx
 }
 
