@@ -13,6 +13,7 @@ publish = false
 # Shared versions (D2): the same crates and versions as Mini 2, plus xxhash-rust (D4).
 [workspace.dependencies]
 mrc-common = { path = "crates/common" }
+mrc-coordinator = { path = "crates/coordinator" }
 mrc-node = { path = "crates/node" }
 bytes = "1.12.1"
 clap = { version = "4.6.7", features = ["derive"] }

@@ -258,7 +258,9 @@ name = "mrc-router"
 version = "0.1.0"
 dependencies = [
  "bytes",
+ "clap",
  "mrc-common",
+ "mrc-coordinator",
  "mrc-node",
  "thiserror",
  "tokio",
