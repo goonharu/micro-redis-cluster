@@ -3,8 +3,8 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 6 / 13 decided
-- Phase: M0 merged (4fbbedb); Round 2 (D4-D7) in design, blocks M1
+- Decisions: 7 / 13 decided
+- Phase: M0 merged (4fbbedb); Round 2 done, M1 unblocked; Round 3 (D8-D12) next
 - Last updated: 2026-12-02
 
 Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
@@ -18,7 +18,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D4  | Virtual node placement on the ring                     | 2 Static cluster| ✅     | M1        |
 | D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ✅     | M1        |
 | D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ✅     | M1        |
-| D7  | Testing strategy                                       | 2 Static cluster| ⚪     | M1        |
+| D7  | Testing strategy                                       | 2 Static cluster| ✅     | M1        |
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ⚪     | M3        |
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ⚪     | M3        |
 | D10 | Migration strategy                                     | 3 The heart     | ⚪     | M3        |
@@ -178,6 +178,16 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **D6c `cluster-ctl status`:** a human-readable table by default, plus `--json` with the same data. Shows the current epoch, every member node with its key count, and the progress of any change underway. Key counts are fetched live from each node at `status` time; a node that doesn't answer within ~1s shows `?` instead of failing the whole command. The progress line's exact content depends on D12; leave a clearly marked placeholder until then.
 - **D6d `MRC.INFO` on every process:** node, router and coordinator each answer `MRC.INFO` with Redis-INFO-style `key:value` lines (bulk string): at least `role`, `addr`, `epoch`, and for nodes `keys`. A router answers `MRC.INFO` itself, about itself; every other `MRC.*` sent by a client to a router is still an unknown command (D3).
 - **Builder notes:** `crates/common/src/session.rs` currently treats every `MRC.*` as unknown (correct for M0). From M1 it must know which role it runs in: routers answer `MRC.INFO` locally and reject all other `MRC.*`; nodes and the coordinator accept their internal `MRC.*` commands. Update the M0 test that expects `MRC.INFO` to be unknown accordingly, and add a test that a router rejects every other `MRC.*`.
+
+## D7: Testing strategy
+- **Status:** decided (2026-12-02)
+- **Why:** mrc-check says THAT something broke; our tests must say WHY. Layers from fast and precise to slow and realistic.
+- **D7a Unit tests on pure logic:** ring, reply decoding, per-role session rules, and later the ownership check and migration-state logic, written as pure functions (Mini 2's core/shell split). "Many keys" coverage uses fixed, deterministic key sets (e.g. `k0`..`k9999`); no `proptest`.
+- **D7b In-process cluster:** integration tests run the coordinator, N nodes and routers as tokio tasks in one test process on OS-assigned ports, driven through a router with our client (D1.1). Every binary is a thin `main` over a library crate.
+- **D7c Reproducing races:** a test-only delaying TCP proxy placed between router and node (and anywhere else needed) that can hold or delay traffic on command. This models both a slow network and a paused router without touching production code. Production-code hooks behind a feature flag are allowed ONLY if a specific race can't be reached through the proxy, and each one must be recorded here first.
+- **D7d mrc-check:** `cargo test` stays self-contained (no dependency on the tools repo). mrc-check runs via `scripts/check.sh` as a milestone gate: M3 = default schedule, 1 router; M4 = 2 routers, one paused; before demo day = a long `--repeat` soak run plus a `--strict` run for information. In-process tests do their own lighter checks: every acknowledged write present, no push applied twice.
+- **D7e Flakiness rules:** no sleep-based timing for correctness (wait on real readiness signals); generous timeouts; every new concurrency test runs 5 times in a row before its milestone merges.
+- **D7f CI:** a GitHub Actions workflow runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every push and pull request.
 
 <!-- Template:
 ## D#: [title]
