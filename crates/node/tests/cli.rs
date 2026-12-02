@@ -4,7 +4,7 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -75,12 +75,9 @@ fn a_bad_advertise_value_is_refused() {
 
 #[test]
 fn the_advertised_address_and_pid_are_reported_g9_g16() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
     let mut node = Running(
         mrc_node()
-            .args(["--port", &addr.port().to_string()])
+            .args(["--port", "0"])
             .args(["--advertise", "node.example:7001"])
             .stdout(Stdio::piped())
             .spawn()
@@ -93,7 +90,7 @@ fn the_advertised_address_and_pid_are_reported_g9_g16() {
     assert!(line.contains("node{addr=node.example:7001}"), "{line}");
     assert!(line.contains("listening"), "{line}");
 
-    let mut c = TcpStream::connect(addr).unwrap();
+    let mut c = TcpStream::connect(listening_addr(&line)).unwrap();
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c.write_all(b"*1\r\n$8\r\nMRC.INFO\r\n").unwrap();
     let text = format!(
@@ -104,6 +101,14 @@ fn the_advertised_address_and_pid_are_reported_g9_g16() {
     let mut got = vec![0; expected.len()];
     c.read_exact(&mut got).unwrap();
     assert_eq!(String::from_utf8_lossy(&got), expected);
+}
+
+/// The address in the "listening" log line. Tests start nodes on port 0 and
+/// read the real port here: a port found free beforehand can be taken by
+/// someone else before the node binds it.
+fn listening_addr(line: &str) -> SocketAddr {
+    let (_, addr) = line.rsplit_once("addr=").unwrap();
+    addr.trim().parse().unwrap()
 }
 
 /// Kills the process when the test ends, pass or fail.
@@ -118,12 +123,9 @@ impl Drop for Running {
 
 #[test]
 fn every_log_line_has_a_utc_time_and_the_role_and_address_d6a() {
-    let free = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = free.local_addr().unwrap();
-    drop(free);
     let mut node = Running(
         mrc_node()
-            .args(["--port", &addr.port().to_string()])
+            .args(["--port", "0"])
             // Names only the accept loop, so the tag must survive the filter.
             .env("RUST_LOG", "mrc_common::server=debug")
             .stdout(Stdio::piped())
@@ -141,15 +143,15 @@ fn every_log_line_has_a_utc_time_and_the_role_and_address_d6a() {
     });
     let wait_for = |text: &str| loop {
         let line = lines.recv_timeout(Duration::from_secs(10)).expect(text);
-        assert!(line.contains(&format!("node{{addr={addr}}}")), "{line:?}");
+        assert!(line.contains("node{addr=127.0.0.1:0}"), "{line:?}");
         assert!(!line.contains('\u{1b}'), "color codes in a file: {line:?}");
         let (time, _) = line.split_once(' ').unwrap();
         assert!(time.contains('T') && time.ends_with('Z'), "{line:?}");
         if line.contains(text) {
-            break;
+            break line;
         }
     };
-    wait_for("listening");
+    let addr = listening_addr(&wait_for("listening"));
     drop(TcpStream::connect(addr).unwrap());
     // Logged by the connection's own task.
     wait_for("connection closed");
