@@ -10,7 +10,7 @@ edition = "2024"
 rust-version = "1.88"
 publish = false
 
-# Shared versions (D2): the same crates and versions as Mini 2.
+# Shared versions (D2): the same crates and versions as Mini 2, plus xxhash-rust (D4).
 [workspace.dependencies]
 mrc-common = { path = "crates/common" }
 bytes = "1.12.1"
@@ -21,6 +21,7 @@ tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "i
 tokio-util = { version = "0.7.20", features = ["codec"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 # No unwrap()/expect() outside tests (clippy.toml allows them in tests).
 [workspace.lints.clippy]
