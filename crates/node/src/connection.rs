@@ -4,8 +4,9 @@
 //! rules, run data commands on the node's actor, reply, repeat.
 
 use futures_util::{SinkExt, StreamExt};
+use mrc_common::command;
 use mrc_common::resp::{Frame, RespCodec};
-use mrc_common::session::{self, Step};
+use mrc_common::session::{self, Role, Step};
 use tokio::net::TcpStream;
 use tokio_util::codec::Framed;
 use tracing::{debug, error};
@@ -30,8 +31,11 @@ pub(crate) async fn handle(id: u64, stream: TcpStream, node: NodeHandle) {
                 return;
             }
         };
-        let reply = match session::step(&args) {
+        let reply = match session::step(Role::Node, &args) {
             Step::Reply(frame) => frame,
+            // MRC.INFO is answered from M1 step 10 on; until then it stays
+            // unknown, as in M0.
+            Step::Internal(_) => command::unknown_command(&args[0], &args[1..]),
             Step::Data(command) => actor::call(&node, command)
                 .await
                 .unwrap_or_else(|| actor_gone(id)),
