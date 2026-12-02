@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 3 / 13 decided
+- Decisions: 4 / 13 decided
 - Phase: M0 merged (4fbbedb); Round 2 (D4-D7) in design, blocks M1
 - Last updated: 2026-12-02
 
@@ -15,7 +15,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D1  | Starting code base (own Mini 2 / reference / hybrid)   | 1 Foundations   | ✅     | M0        |
 | D2  | Repo layout (one crate vs workspace)                   | 1 Foundations   | ✅     | M0        |
 | D3  | Internal protocol (RESP commands / tarpc / custom)     | 1 Foundations   | ✅     | M1        |
-| D4  | Virtual node placement on the ring                     | 2 Static cluster| ⚪     | M1        |
+| D4  | Virtual node placement on the ring                     | 2 Static cluster| ✅     | M1        |
 | D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ⚪     | M1        |
 | D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ⚪     | M1        |
 | D7  | Testing strategy                                       | 2 Static cluster| ⚪     | M1        |
@@ -133,6 +133,22 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - Routers must never forward `MRC.*` commands from clients. A client sending one gets the standard Redis unknown-command error.
   - The exact command set is defined in D8-D12. The ring/membership encoding is defined in D4/D8.
   - Validate every internal reply strictly; a malformed internal message is a bug to log, never a panic.
+
+## D4: Virtual node placement on the ring
+- **Status:** decided (2026-12-02)
+- **Options considered:** A) hash-derived tokens `xxh3("<addr>#<i>")` · B) random tokens chosen and stored by the coordinator · C) balanced partitions (Dynamo "strategy 3")
+- **Chosen:** A (hash-derived, deterministic)
+- **Why:** anyone who knows `{members, V}` rebuilds the identical ring, so only `{epoch, members, V}` has to be distributed (D8) and routers/nodes can't disagree about token positions. Classic consistent hashing, so the balance-vs-V experiment (D13) is meaningful.
+- **No-lost-write / ownership impact:** ownership checks (D9) compare rings by epoch; that is only sound if every process builds the ring from the same inputs with the SAME function. The ring builder lives in exactly one place (`crates/common`) and is pinned by golden tests.
+- **Builder notes:**
+  - `crates/common/src/ring.rs`. A node's ID is its address string exactly as given to `cluster-ctl add-node` (e.g. `127.0.0.1:7004`); no normalization.
+  - Token for virtual node `i` (0-based) of node `id`: `xxh3_64` with seed 0 over the UTF-8 bytes of `"{id}#{i}"` (`i` in decimal, no padding). Key position: `xxh3_64` seed 0 over the raw key bytes (S5). Crate: `xxhash-rust` with the `xxh3` feature (new dependency, approved for M1).
+  - V (`vnodes`) is cluster-wide: coordinator flag `--vnodes`, default 100, must be >= 1. It is part of the ring description every process receives (D8).
+  - Representation: a `Vec<(u64 token, NodeId)>` sorted by `(token, id)`. Owner of position `p` = the first entry with `token >= p` (binary search, e.g. `partition_point`), wrapping to entry 0 when `p` is past the last token. Each token owns `(previous token, token]`.
+  - Tie-break: two equal tokens sort by node ID (byte order), so the smaller ID owns that position. Astronomically rare, but deterministic.
+  - Member order must not matter: the ring is built from the member SET. An empty ring has no owner (`None`).
+  - Also provide (needed by D10 migration and D13 movement experiment): the list of `(lo, hi]` ranges each node owns, and a diff between two rings giving every range whose owner changes, as `(range, from, to)`.
+  - Tests: golden owners for a few fixed keys and members (pins the hash/format), wraparound at the top of the ring, tie-break, shuffled member order gives the same ring, and the consistency properties: adding a node only moves keys TO it; removing a node only moves keys that WERE on it.
 
 <!-- Template:
 ## D#: [title]
