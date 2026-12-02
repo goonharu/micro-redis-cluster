@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 4 / 13 decided
+- Decisions: 5 / 13 decided
 - Phase: M0 merged (4fbbedb); Round 2 (D4-D7) in design, blocks M1
 - Last updated: 2026-12-02
 
@@ -16,7 +16,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D2  | Repo layout (one crate vs workspace)                   | 1 Foundations   | ✅     | M0        |
 | D3  | Internal protocol (RESP commands / tarpc / custom)     | 1 Foundations   | ✅     | M1        |
 | D4  | Virtual node placement on the ring                     | 2 Static cluster| ✅     | M1        |
-| D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ⚪     | M1        |
+| D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ✅     | M1        |
 | D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ⚪     | M1        |
 | D7  | Testing strategy                                       | 2 Static cluster| ⚪     | M1        |
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ⚪     | M3        |
@@ -45,7 +45,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q3: Demo-day helper?
 - Q4 (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
 - Q5 (-> M2): Where does the written migration plan live? Proposal: docs/MIGRATION.md (builder writes it), README summarizes and links.
-- Q6 (-> D5): Pid files must match mrc-check's `--router-pid @run/router-<port>.pid` form.
+- Q6: ✅ resolved by D5d (`run/<role>-<port>.pid`).
 - Q7 (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
   can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
   timeout or reconnect, and pushes can't have a client-facing timeout. Decide the exact rule in D11.
@@ -149,6 +149,22 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - Member order must not matter: the ring is built from the member SET. An empty ring has no owner (`None`).
   - Also provide (needed by D10 migration and D13 movement experiment): the list of `(lo, hi]` ranges each node owns, and a diff between two rings giving every range whose owner changes, as `(range, from, to)`.
   - Tests: golden owners for a few fixed keys and members (pins the hash/format), wraparound at the top of the ring, tie-break, shuffled member order gives the same ring, and the consistency properties: adding a node only moves keys TO it; removing a node only moves keys that WERE on it.
+
+## D5: Ports, startup scripts, pid files
+- **Status:** decided (2026-12-02)
+- **Why:** mrc-check has hard contracts here (S17-S19); these choices make the spec's example command work as-is and avoid two traps (a node that isn't listening yet, and a pid that isn't the real process).
+- **D5a Default ports (local cluster):** coordinator `7000`, nodes `7001`-`7003`, routers `6379` and `6380`, matching the spec and mrc-check examples exactly. (Any local Redis on 6379 must be stopped first.)
+- **D5b `start-node.sh` port:** start at `7100 + MRC_NODE_SEQ`; if that port is busy, try the next one, up to 50 tries, then fail with a clear message. TRAP: the script must wait until the node actually answers `PING` (retry for up to ~5s) BEFORE printing `host:port` as its last stdout line and exiting.
+- **D5c Bind vs advertised address:** scripts read `MRC_BIND` (default `127.0.0.1`; `0.0.0.0` for multi-machine) and `MRC_HOST` (advertised host, default `127.0.0.1`), and the node's ID/printed address is `$MRC_HOST:$PORT`. Binaries keep `--bind`.
+- **D5d Pid files and logs:** `run/<role>-<port>.pid` and `run/<role>-<port>.log` (e.g. `run/router-6380.pid`, matching mrc-check's `--router-pid @run/router-6380.pid`). The script writes `$!` after starting the process in the background. TRAP: scripts start the BUILT release binary directly (`target/release/mrc-router` etc.), never via `cargo run`, otherwise `$!` is cargo's pid and SIGSTOP pauses cargo instead of the router. Node output goes to its log file, not the script's stdout.
+- **D5e Scripts we ship (`scripts/`):**
+  - `start-cluster.sh`: `cargo build --release`, then the coordinator, 3 nodes and 2 routers, with pid files and logs; prints what's running and how to connect.
+  - `start-node.sh`: the `--start-node` contract (D5b, D5c).
+  - `stop-node.sh`: for `--stop-node`; kills the node named by `MRC_NODE_ADDR` via its pid file.
+  - `stop-cluster.sh`: kills everything in `run/*.pid` and removes the pid files.
+  - `check.sh`: runs mrc-check (built from `../goms-2026-t1-tools`) with our exact flags; extra arguments are passed through (e.g. `--schedule ""`, `--duration`).
+- **D5f Initial members (static cluster, M1):** the coordinator accepts repeated `--node <addr>` flags as the initial members at epoch 1 (same idea as `mrc-check --node`). `add-node` / `remove-node` arrive in M3.
+- **Builder notes:** scripts are POSIX `sh`/bash that run on macOS (BSD userland: no GNU-only flags), fail fast (`set -eu`), and print clear errors. Add `mrc-history-*.jsonl` to `.gitignore` (S21).
 
 <!-- Template:
 ## D#: [title]
