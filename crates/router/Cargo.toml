@@ -1,0 +1,17 @@
+[package]
+name = "mrc-router"
+description = "Micro-Redis Cluster router: forwards client commands to the nodes that own their keys."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+mrc-common.workspace = true
+bytes.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

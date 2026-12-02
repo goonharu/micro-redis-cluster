@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 # Crates join in the milestone that needs them (D2, M0 plan gap 2):
-# router, cluster-ctl and bench come later.
-members = ["crates/common", "crates/coordinator", "crates/node"]
+# cluster-ctl and bench come later.
+members = ["crates/common", "crates/coordinator", "crates/node", "crates/router"]
 
 [workspace.package]
 version = "0.1.0"

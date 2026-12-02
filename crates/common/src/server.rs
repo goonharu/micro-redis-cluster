@@ -19,6 +19,9 @@ use crate::resp::{Frame, RespCodec};
 /// Redis's default `maxclients` (Mini 2 D4a).
 pub const DEFAULT_MAX_CLIENTS: usize = 10_000;
 
+/// The error a connection over the cap gets before it is closed (Mini 2 D4a).
+pub const OVER_CAP: &str = "ERR max number of clients reached";
+
 /// How long the accept loop sleeps after a failed `accept` (Mini 2 D4a).
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
@@ -112,7 +115,7 @@ where
 /// Tell the client why it is being turned away, then close (Mini 2 D4a).
 async fn reject_over_cap(stream: TcpStream) {
     let mut framed = Framed::new(stream, RespCodec::new());
-    let reply = Frame::Error("ERR max number of clients reached".into());
+    let reply = Frame::Error(OVER_CAP.into());
     if let Err(err) = framed.send(reply).await {
         debug!(%err, "could not deliver over-cap error");
     }
