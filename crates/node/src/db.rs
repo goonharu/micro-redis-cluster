@@ -64,7 +64,10 @@ impl Db {
     }
 
     fn exists(&self, keys: &[Bytes]) -> Frame {
-        let found = keys.iter().filter(|key| self.data.contains_key(*key)).count();
+        let found = keys
+            .iter()
+            .filter(|key| self.data.contains_key(*key))
+            .count();
         Frame::Integer(i64::try_from(found).unwrap_or(i64::MAX))
     }
 
@@ -77,7 +80,11 @@ impl Db {
         if values.is_empty() {
             return Frame::Error("ERR internal error: push without values".into());
         }
-        let list = match self.data.entry(key).or_insert_with(|| Value::List(VecDeque::new())) {
+        let list = match self
+            .data
+            .entry(key)
+            .or_insert_with(|| Value::List(VecDeque::new()))
+        {
             Value::List(list) => list,
             Value::String(_) => return Frame::Error(WRONGTYPE.into()),
         };
@@ -93,7 +100,9 @@ impl Db {
     /// LLEN: a missing key is an empty list (0), a string is WRONGTYPE.
     fn llen(&self, key: &Bytes) -> Frame {
         match self.data.get(key) {
-            Some(Value::List(list)) => Frame::Integer(i64::try_from(list.len()).unwrap_or(i64::MAX)),
+            Some(Value::List(list)) => {
+                Frame::Integer(i64::try_from(list.len()).unwrap_or(i64::MAX))
+            }
             Some(Value::String(_)) => Frame::Error(WRONGTYPE.into()),
             None => Frame::Integer(0),
         }
@@ -141,7 +150,9 @@ mod tests {
     fn run(db: &mut Db, command: Command) -> Frame {
         let reply = db.execute(command);
         assert!(
-            db.data.values().all(|value| !matches!(value, Value::List(list) if list.is_empty())),
+            db.data
+                .values()
+                .all(|value| !matches!(value, Value::List(list) if list.is_empty())),
             "an empty list was left behind"
         );
         reply
@@ -152,11 +163,22 @@ mod tests {
     }
 
     fn set(db: &mut Db, key: &str, value: &str) -> Frame {
-        run(db, Command::Set { key: b(key), value: b(value) })
+        run(
+            db,
+            Command::Set {
+                key: b(key),
+                value: b(value),
+            },
+        )
     }
 
     fn exists(db: &mut Db, keys: &[&str]) -> Frame {
-        run(db, Command::Exists { keys: keys.iter().map(|k| b(k)).collect() })
+        run(
+            db,
+            Command::Exists {
+                keys: keys.iter().map(|k| b(k)).collect(),
+            },
+        )
     }
 
     fn ok() -> Frame {
@@ -196,7 +218,13 @@ mod tests {
         let mut db = Db::new();
         let key = Bytes::from_static(b"\x00\xff\r\n");
         let value = Bytes::from_static(b"\xfe\x00 value");
-        run(&mut db, Command::Set { key: key.clone(), value: value.clone() });
+        run(
+            &mut db,
+            Command::Set {
+                key: key.clone(),
+                value: value.clone(),
+            },
+        );
         assert_eq!(run(&mut db, Command::Get { key }), Frame::Bulk(value));
     }
 
@@ -234,27 +262,37 @@ mod tests {
     #[test]
     fn get_on_a_list_is_wrongtype() {
         let mut db = Db::new();
-        db.data.insert(b("l"), Value::List(VecDeque::from([b("x")])));
+        db.data
+            .insert(b("l"), Value::List(VecDeque::from([b("x")])));
         assert_eq!(get(&mut db, "l"), Frame::Error(WRONGTYPE.into()));
     }
 
     #[test]
     fn exists_on_a_list_is_fine() {
         let mut db = Db::new();
-        db.data.insert(b("l"), Value::List(VecDeque::from([b("x")])));
+        db.data
+            .insert(b("l"), Value::List(VecDeque::from([b("x")])));
         assert_eq!(exists(&mut db, &["l"]), Frame::Integer(1));
     }
 
     #[test]
     fn set_replaces_a_list() {
         let mut db = Db::new();
-        db.data.insert(b("l"), Value::List(VecDeque::from([b("x")])));
+        db.data
+            .insert(b("l"), Value::List(VecDeque::from([b("x")])));
         assert_eq!(set(&mut db, "l", "now a string"), ok());
         assert_eq!(get(&mut db, "l"), Frame::Bulk(b("now a string")));
     }
 
     fn push(db: &mut Db, side: Side, key: &str, values: &[&str]) -> Frame {
-        run(db, Command::Push { key: b(key), side, values: values.iter().map(|v| b(v)).collect() })
+        run(
+            db,
+            Command::Push {
+                key: b(key),
+                side,
+                values: values.iter().map(|v| b(v)).collect(),
+            },
+        )
     }
 
     fn list_of(db: &Db, key: &str) -> Vec<Bytes> {
@@ -279,14 +317,20 @@ mod tests {
     #[test]
     fn rpush_appends_in_argument_order() {
         let mut db = Db::new();
-        assert_eq!(push(&mut db, Side::Right, "l", &["a", "b", "c"]), Frame::Integer(3));
+        assert_eq!(
+            push(&mut db, Side::Right, "l", &["a", "b", "c"]),
+            Frame::Integer(3)
+        );
         assert_eq!(list_of(&db, "l"), bs(&["a", "b", "c"]));
     }
 
     #[test]
     fn lpush_with_several_values_reverses_them() {
         let mut db = Db::new();
-        assert_eq!(push(&mut db, Side::Left, "l", &["a", "b", "c"]), Frame::Integer(3));
+        assert_eq!(
+            push(&mut db, Side::Left, "l", &["a", "b", "c"]),
+            Frame::Integer(3)
+        );
         assert_eq!(list_of(&db, "l"), bs(&["c", "b", "a"]));
     }
 
@@ -303,8 +347,14 @@ mod tests {
     fn push_on_a_string_is_wrongtype_and_changes_nothing() {
         let mut db = Db::new();
         set(&mut db, "s", "v");
-        assert_eq!(push(&mut db, Side::Left, "s", &["x"]), Frame::Error(WRONGTYPE.into()));
-        assert_eq!(push(&mut db, Side::Right, "s", &["x", "y"]), Frame::Error(WRONGTYPE.into()));
+        assert_eq!(
+            push(&mut db, Side::Left, "s", &["x"]),
+            Frame::Error(WRONGTYPE.into())
+        );
+        assert_eq!(
+            push(&mut db, Side::Right, "s", &["x", "y"]),
+            Frame::Error(WRONGTYPE.into())
+        );
         assert_eq!(get(&mut db, "s"), Frame::Bulk(b("v")));
     }
 
@@ -327,21 +377,34 @@ mod tests {
         let mut db = Db::new();
         push(&mut db, Side::Left, "k", &["a"]);
         set(&mut db, "k", "s");
-        assert_eq!(push(&mut db, Side::Left, "k", &["a"]), Frame::Error(WRONGTYPE.into()));
+        assert_eq!(
+            push(&mut db, Side::Left, "k", &["a"]),
+            Frame::Error(WRONGTYPE.into())
+        );
     }
 
     #[test]
     fn push_keeps_empty_and_binary_elements() {
         let mut db = Db::new();
         let weird = Bytes::from_static(b"\x00\r\n\xff");
-        run(&mut db, Command::Push { key: b("l"), side: Side::Right, values: vec![b(""), weird.clone()] });
+        run(
+            &mut db,
+            Command::Push {
+                key: b("l"),
+                side: Side::Right,
+                values: vec![b(""), weird.clone()],
+            },
+        );
         assert_eq!(list_of(&db, "l"), vec![b(""), weird]);
     }
 
     #[test]
     fn push_without_values_never_creates_an_empty_list() {
         let mut db = Db::new();
-        assert!(matches!(push(&mut db, Side::Left, "l", &[]), Frame::Error(_)));
+        assert!(matches!(
+            push(&mut db, Side::Left, "l", &[]),
+            Frame::Error(_)
+        ));
         assert_eq!(exists(&mut db, &["l"]), Frame::Integer(0));
     }
 
@@ -353,7 +416,11 @@ mod tests {
     fn llen_of_a_missing_key_is_zero() {
         let mut db = Db::new();
         assert_eq!(llen(&mut db, "nope"), Frame::Integer(0));
-        assert_eq!(exists(&mut db, &["nope"]), Frame::Integer(0), "LLEN creates nothing");
+        assert_eq!(
+            exists(&mut db, &["nope"]),
+            Frame::Integer(0),
+            "LLEN creates nothing"
+        );
     }
 
     #[test]
@@ -381,7 +448,14 @@ mod tests {
     }
 
     fn lrange(db: &mut Db, key: &str, start: i64, stop: i64) -> Frame {
-        run(db, Command::Lrange { key: b(key), start, stop })
+        run(
+            db,
+            Command::Lrange {
+                key: b(key),
+                start,
+                stop,
+            },
+        )
     }
 
     fn array(items: &[&str]) -> Frame {
@@ -400,7 +474,10 @@ mod tests {
         let mut db = one_two_three();
         assert_eq!(lrange(&mut db, "l", 0, 0), array(&["one"]));
         assert_eq!(lrange(&mut db, "l", -3, 2), array(&["one", "two", "three"]));
-        assert_eq!(lrange(&mut db, "l", -100, 100), array(&["one", "two", "three"]));
+        assert_eq!(
+            lrange(&mut db, "l", -100, 100),
+            array(&["one", "two", "three"])
+        );
         assert_eq!(lrange(&mut db, "l", 5, 10), array(&[]));
     }
 
@@ -419,8 +496,16 @@ mod tests {
         let mut db = one_two_three();
         assert_eq!(lrange(&mut db, "l", 2, 1), array(&[]), "start after stop");
         assert_eq!(lrange(&mut db, "l", 3, 3), array(&[]), "start == len");
-        assert_eq!(lrange(&mut db, "l", 0, -4), array(&[]), "stop before the head");
-        assert_eq!(lrange(&mut db, "l", -100, -50), array(&[]), "both before the head");
+        assert_eq!(
+            lrange(&mut db, "l", 0, -4),
+            array(&[]),
+            "stop before the head"
+        );
+        assert_eq!(
+            lrange(&mut db, "l", -100, -50),
+            array(&[]),
+            "both before the head"
+        );
         assert_eq!(lrange(&mut db, "l", -1, -2), array(&[]));
     }
 
@@ -439,7 +524,11 @@ mod tests {
     fn lrange_of_a_missing_key_is_an_empty_array() {
         let mut db = Db::new();
         assert_eq!(lrange(&mut db, "nope", 0, -1), array(&[]));
-        assert_eq!(exists(&mut db, &["nope"]), Frame::Integer(0), "LRANGE creates nothing");
+        assert_eq!(
+            exists(&mut db, &["nope"]),
+            Frame::Integer(0),
+            "LRANGE creates nothing"
+        );
     }
 
     #[test]

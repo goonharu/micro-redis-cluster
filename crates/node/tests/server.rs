@@ -25,7 +25,9 @@ async fn ping_gets_pong() {
 async fn ping_with_message_is_echoed() {
     let addr = start().await;
     let mut c = TcpStream::connect(addr).await.unwrap();
-    c.write_all(b"*2\r\n$4\r\nping\r\n$2\r\nhi\r\n").await.unwrap();
+    c.write_all(b"*2\r\n$4\r\nping\r\n$2\r\nhi\r\n")
+        .await
+        .unwrap();
     expect(&mut c, b"$2\r\nhi\r\n").await;
 }
 
@@ -33,8 +35,14 @@ async fn ping_with_message_is_echoed() {
 async fn unknown_command_keeps_connection_open() {
     let addr = start().await;
     let mut c = TcpStream::connect(addr).await.unwrap();
-    c.write_all(b"*2\r\n$3\r\nFOO\r\n$1\r\na\r\n").await.unwrap();
-    expect(&mut c, b"-ERR unknown command 'FOO', with args beginning with: 'a' \r\n").await;
+    c.write_all(b"*2\r\n$3\r\nFOO\r\n$1\r\na\r\n")
+        .await
+        .unwrap();
+    expect(
+        &mut c,
+        b"-ERR unknown command 'FOO', with args beginning with: 'a' \r\n",
+    )
+    .await;
     c.write_all(PING).await.unwrap();
     expect(&mut c, b"+PONG\r\n").await;
 }
@@ -52,7 +60,11 @@ async fn back_to_back_commands_reply_in_order() {
     batch.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n");
     batch.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n");
     c.write_all(&batch).await.unwrap();
-    expect(&mut c, b"+PONG\r\n$1\r\nx\r\n-ERR unknown command 'BAD'\r\n+OK\r\n$1\r\nv\r\n").await;
+    expect(
+        &mut c,
+        b"+PONG\r\n$1\r\nx\r\n-ERR unknown command 'BAD'\r\n+OK\r\n$1\r\nv\r\n",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -68,18 +80,28 @@ async fn unknown_command_error_is_byte_identical_to_redis_8() {
     let cases: Vec<(Vec<&[u8]>, Vec<u8>)> = vec![
         // No args: Redis 8 drops the "with args" suffix.
         (vec![b"FOO"], b"-ERR unknown command 'FOO'\r\n".to_vec()),
-        (vec![b"FOO", b""], b"-ERR unknown command 'FOO', with args beginning with: '' \r\n".to_vec()),
+        (
+            vec![b"FOO", b""],
+            b"-ERR unknown command 'FOO', with args beginning with: '' \r\n".to_vec(),
+        ),
         // The name is capped at 128 bytes.
-        (vec![&x200], format!("-ERR unknown command '{x128}'\r\n").into_bytes()),
+        (
+            vec![&x200],
+            format!("-ERR unknown command '{x128}'\r\n").into_bytes(),
+        ),
         (
             vec![&x200, b"a"],
-            format!("-ERR unknown command '{x128}', with args beginning with: 'a' \r\n").into_bytes(),
+            format!("-ERR unknown command '{x128}', with args beginning with: 'a' \r\n")
+                .into_bytes(),
         ),
         // The args share one 128-byte budget, quotes included.
         (
             vec![b"FOO", &y10k, &z10k],
-            format!("-ERR unknown command 'FOO', with args beginning with: '{}' \r\n", "y".repeat(128))
-                .into_bytes(),
+            format!(
+                "-ERR unknown command 'FOO', with args beginning with: '{}' \r\n",
+                "y".repeat(128)
+            )
+            .into_bytes(),
         ),
         (
             vec![b"FOO", &y100, &z100],
@@ -91,13 +113,19 @@ async fn unknown_command_error_is_byte_identical_to_redis_8() {
             .into_bytes(),
         ),
         // C strings: everything from a NUL byte on is cut.
-        (vec![b"ab\x00cd", b"z"], b"-ERR unknown command 'ab', with args beginning with: 'z' \r\n".to_vec()),
+        (
+            vec![b"ab\x00cd", b"z"],
+            b"-ERR unknown command 'ab', with args beginning with: 'z' \r\n".to_vec(),
+        ),
         (
             vec![b"FOO", b"a\x00b", b"c"],
             b"-ERR unknown command 'FOO', with args beginning with: 'a' 'c' \r\n".to_vec(),
         ),
         // CR and LF become spaces.
-        (vec![b"a\r\nb", b"z"], b"-ERR unknown command 'a  b', with args beginning with: 'z' \r\n".to_vec()),
+        (
+            vec![b"a\r\nb", b"z"],
+            b"-ERR unknown command 'a  b', with args beginning with: 'z' \r\n".to_vec(),
+        ),
         // Non-UTF-8 bytes are echoed as they are.
         (
             vec![b"\xff\xfe", b"\xff"],
@@ -109,7 +137,10 @@ async fn unknown_command_error_is_byte_identical_to_redis_8() {
     for (command, expected) in cases {
         c.write_all(&encode_raw(&command)).await.unwrap();
         let mut got = vec![0u8; expected.len()];
-        timeout(Duration::from_secs(5), c.read_exact(&mut got)).await.expect("timed out").unwrap();
+        timeout(Duration::from_secs(5), c.read_exact(&mut got))
+            .await
+            .expect("timed out")
+            .unwrap();
         assert_eq!(got, expected, "{}", String::from_utf8_lossy(&expected));
     }
     c.write_all(PING).await.unwrap();

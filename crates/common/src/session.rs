@@ -74,7 +74,10 @@ mod tests {
     use super::*;
 
     fn args(parts: &[&str]) -> Vec<Bytes> {
-        parts.iter().map(|p| Bytes::copy_from_slice(p.as_bytes())).collect()
+        parts
+            .iter()
+            .map(|p| Bytes::copy_from_slice(p.as_bytes()))
+            .collect()
     }
 
     fn run(parts: &[&str]) -> Step {
@@ -107,7 +110,14 @@ mod tests {
 
     #[test]
     fn select_any_other_index_is_an_error_s1() {
-        for index in ["1", "15", "16", "-1", "9223372036854775807", "-9223372036854775808"] {
+        for index in [
+            "1",
+            "15",
+            "16",
+            "-1",
+            "9223372036854775807",
+            "-9223372036854775808",
+        ] {
             assert_eq!(run(&["SELECT", index]), err(SELECT_NOT_ZERO), "{index:?}");
         }
     }
@@ -115,7 +125,18 @@ mod tests {
     #[test]
     fn select_needs_a_strict_integer() {
         // As Redis's string2ll (Mini 2 D3k, Mini 2 BUG-004).
-        for bad in ["abc", "", "0.0", "+0", " 0", "0 ", "00", "-0", "1.5", "9223372036854775808"] {
+        for bad in [
+            "abc",
+            "",
+            "0.0",
+            "+0",
+            " 0",
+            "0 ",
+            "00",
+            "-0",
+            "1.5",
+            "9223372036854775808",
+        ] {
             assert_eq!(run(&["SELECT", bad]), err(NOT_AN_INTEGER), "{bad:?}");
         }
     }
@@ -133,8 +154,14 @@ mod tests {
     fn ping_replies_pong_or_echoes() {
         assert_eq!(run(&["PING"]), Step::Reply(Frame::Simple("PONG".into())));
         assert_eq!(run(&["ping"]), Step::Reply(Frame::Simple("PONG".into())));
-        assert_eq!(run(&["PING", "x"]), Step::Reply(Frame::Bulk(Bytes::from_static(b"x"))));
-        assert_eq!(run(&["PING", "a", "b"]), err("ERR wrong number of arguments for 'ping' command"));
+        assert_eq!(
+            run(&["PING", "x"]),
+            Step::Reply(Frame::Bulk(Bytes::from_static(b"x")))
+        );
+        assert_eq!(
+            run(&["PING", "a", "b"]),
+            err("ERR wrong number of arguments for 'ping' command")
+        );
     }
 
     #[test]
@@ -148,13 +175,20 @@ mod tests {
         );
         assert_eq!(
             run(&["LRANGE", "k", "0", "-1"]),
-            Step::Data(Command::Lrange { key: Bytes::from_static(b"k"), start: 0, stop: -1 })
+            Step::Data(Command::Lrange {
+                key: Bytes::from_static(b"k"),
+                start: 0,
+                stop: -1
+            })
         );
     }
 
     #[test]
     fn invalid_data_commands_are_answered_without_forwarding() {
-        assert_eq!(run(&["GET"]), err("ERR wrong number of arguments for 'get' command"));
+        assert_eq!(
+            run(&["GET"]),
+            err("ERR wrong number of arguments for 'get' command")
+        );
         assert_eq!(run(&["LRANGE", "k", "x", "0"]), err(NOT_AN_INTEGER));
         assert_eq!(run(&["FOO"]), err("ERR unknown command 'FOO'"));
         assert_eq!(run(&["MRC.INFO"]), err("ERR unknown command 'MRC.INFO'"));

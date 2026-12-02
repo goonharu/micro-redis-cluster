@@ -32,7 +32,9 @@ pub(crate) async fn handle(id: u64, stream: TcpStream, node: NodeHandle) {
         };
         let reply = match session::step(&args) {
             Step::Reply(frame) => frame,
-            Step::Data(command) => actor::call(&node, command).await.unwrap_or_else(|| actor_gone(id)),
+            Step::Data(command) => actor::call(&node, command)
+                .await
+                .unwrap_or_else(|| actor_gone(id)),
         };
         if let Err(err) = conn.send(reply).await {
             debug!(id, %err, "write failed");

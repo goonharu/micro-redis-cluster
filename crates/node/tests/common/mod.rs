@@ -20,7 +20,8 @@ pub const PING: &[u8] = b"*1\r\n$4\r\nPING\r\n";
 pub const OK: &str = "+OK\r\n";
 pub const NIL: &str = "$-1\r\n";
 pub const EMPTY_ARRAY: &str = "*0\r\n";
-pub const WRONGTYPE: &str = "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
+pub const WRONGTYPE: &str =
+    "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 pub const NOT_INT: &str = "-ERR value is not an integer or out of range\r\n";
 
 /// Start a node with `config` on an OS-picked port; return its address.
@@ -69,7 +70,10 @@ pub async fn expect(stream: &mut TcpStream, expected: &[u8]) {
         .await
         .expect("timed out waiting for reply")
         .unwrap();
-    assert_eq!(String::from_utf8_lossy(&buf), String::from_utf8_lossy(expected));
+    assert_eq!(
+        String::from_utf8_lossy(&buf),
+        String::from_utf8_lossy(expected)
+    );
 }
 
 /// Assert the node closes the connection (EOF) with nothing more to say.

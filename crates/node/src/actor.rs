@@ -23,7 +23,10 @@ const MAILBOX_CAPACITY: usize = 1024;
 #[derive(Debug)]
 pub enum Request {
     /// A client's data command; the reply goes back on `reply`.
-    Client { command: Command, reply: oneshot::Sender<Frame> },
+    Client {
+        command: Command,
+        reply: oneshot::Sender<Frame>,
+    },
 }
 
 /// Handle to the node's actor. Cloning is cheap; every connection holds one.
@@ -80,7 +83,10 @@ mod tests {
     }
 
     fn set(key: &str, value: &str) -> Command {
-        Command::Set { key: b(key), value: b(value) }
+        Command::Set {
+            key: b(key),
+            value: b(value),
+        }
     }
 
     fn get(key: &str) -> Command {
@@ -90,7 +96,10 @@ mod tests {
     #[tokio::test]
     async fn actor_executes_commands_in_order() {
         let node = spawn();
-        assert_eq!(call(&node, set("k", "v")).await, Some(Frame::Simple("OK".into())));
+        assert_eq!(
+            call(&node, set("k", "v")).await,
+            Some(Frame::Simple("OK".into()))
+        );
         assert_eq!(call(&node, get("k")).await, Some(Frame::Bulk(b("v"))));
     }
 
@@ -127,7 +136,12 @@ mod tests {
         let node = spawn();
         let (reply, answer) = oneshot::channel();
         drop(answer); // the client left before the reply
-        node.send(Request::Client { command: set("k", "v"), reply }).await.unwrap();
+        node.send(Request::Client {
+            command: set("k", "v"),
+            reply,
+        })
+        .await
+        .unwrap();
         assert_eq!(call(&node, get("k")).await, Some(Frame::Bulk(b("v"))));
     }
 

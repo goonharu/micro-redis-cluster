@@ -36,7 +36,8 @@ async fn multi_key_exists_counts_a_repeated_key_each_time() {
     c.cmd(&["SET", "s", "v"], OK).await;
     c.cmd(&["RPUSH", "l", "a"], ":1\r\n").await;
     c.cmd(&["EXISTS", "s", "s", "s"], ":3\r\n").await;
-    c.cmd(&["EXISTS", "s", "l", "nope", "s", "l"], ":4\r\n").await;
+    c.cmd(&["EXISTS", "s", "l", "nope", "s", "l"], ":4\r\n")
+        .await;
     c.cmd(&["EXISTS", "nope", "nope"], ":0\r\n").await;
 }
 
@@ -44,10 +45,26 @@ async fn multi_key_exists_counts_a_repeated_key_each_time() {
 async fn data_command_arity_errors_keep_the_connection_open() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
-    c.cmd(&["GET"], "-ERR wrong number of arguments for 'get' command\r\n").await;
-    c.cmd(&["SET", "k"], "-ERR wrong number of arguments for 'set' command\r\n").await;
-    c.cmd(&["SET", "k", "v", "EX", "10"], "-ERR wrong number of arguments for 'set' command\r\n").await;
-    c.cmd(&["EXISTS"], "-ERR wrong number of arguments for 'exists' command\r\n").await;
+    c.cmd(
+        &["GET"],
+        "-ERR wrong number of arguments for 'get' command\r\n",
+    )
+    .await;
+    c.cmd(
+        &["SET", "k"],
+        "-ERR wrong number of arguments for 'set' command\r\n",
+    )
+    .await;
+    c.cmd(
+        &["SET", "k", "v", "EX", "10"],
+        "-ERR wrong number of arguments for 'set' command\r\n",
+    )
+    .await;
+    c.cmd(
+        &["EXISTS"],
+        "-ERR wrong number of arguments for 'exists' command\r\n",
+    )
+    .await;
     c.cmd(&["PING"], "+PONG\r\n").await;
     // Nothing was created by the failed attempts.
     c.cmd(&["EXISTS", "k"], ":0\r\n").await;

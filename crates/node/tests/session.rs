@@ -55,7 +55,11 @@ async fn ping_works_with_and_without_a_message() {
     let mut c = Client::connect(addr).await;
     c.cmd(&["PING"], "+PONG\r\n").await;
     c.cmd(&["PING", "hello"], "$5\r\nhello\r\n").await;
-    c.cmd(&["PING", "a", "b"], "-ERR wrong number of arguments for 'ping' command\r\n").await;
+    c.cmd(
+        &["PING", "a", "b"],
+        "-ERR wrong number of arguments for 'ping' command\r\n",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -64,8 +68,16 @@ async fn blocking_pops_are_unknown_commands() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
     c.cmd(&["RPUSH", "l", "a"], ":1\r\n").await;
-    c.cmd(&["BLPOP", "l", "0"], "-ERR unknown command 'BLPOP', with args beginning with: 'l' '0' \r\n").await;
-    c.cmd(&["BRPOP", "l", "0"], "-ERR unknown command 'BRPOP', with args beginning with: 'l' '0' \r\n").await;
+    c.cmd(
+        &["BLPOP", "l", "0"],
+        "-ERR unknown command 'BLPOP', with args beginning with: 'l' '0' \r\n",
+    )
+    .await;
+    c.cmd(
+        &["BRPOP", "l", "0"],
+        "-ERR unknown command 'BRPOP', with args beginning with: 'l' '0' \r\n",
+    )
+    .await;
     // The element is still there.
     c.cmd(&["LLEN", "l"], ":1\r\n").await;
 }
@@ -76,5 +88,6 @@ async fn internal_commands_are_not_client_commands_yet() {
     // has no internal commands until D8-D12 define them.
     let addr = start().await;
     let mut c = Client::connect(addr).await;
-    c.cmd(&["MRC.INFO"], "-ERR unknown command 'MRC.INFO'\r\n").await;
+    c.cmd(&["MRC.INFO"], "-ERR unknown command 'MRC.INFO'\r\n")
+        .await;
 }

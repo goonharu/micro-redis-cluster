@@ -46,7 +46,11 @@ fn write_frame(frame: &Frame, dst: &mut BytesMut) {
 fn write_line(prefix: u8, text: &[u8], dst: &mut BytesMut) {
     dst.put_u8(prefix);
     for &byte in text {
-        dst.put_u8(if byte == b'\r' || byte == b'\n' { b' ' } else { byte });
+        dst.put_u8(if byte == b'\r' || byte == b'\n' {
+            b' '
+        } else {
+            byte
+        });
     }
     dst.extend_from_slice(b"\r\n");
 }
@@ -82,15 +86,15 @@ mod tests {
         assert_eq!(enc(Frame::Integer(42)), b":42\r\n");
         assert_eq!(enc(Frame::Integer(0)), b":0\r\n");
         assert_eq!(enc(Frame::Integer(-7)), b":-7\r\n");
-        assert_eq!(
-            enc(Frame::Integer(i64::MIN)),
-            b":-9223372036854775808\r\n"
-        );
+        assert_eq!(enc(Frame::Integer(i64::MIN)), b":-9223372036854775808\r\n");
     }
 
     #[test]
     fn bulk_strings() {
-        assert_eq!(enc(Frame::Bulk(Bytes::from_static(b"foo"))), b"$3\r\nfoo\r\n");
+        assert_eq!(
+            enc(Frame::Bulk(Bytes::from_static(b"foo"))),
+            b"$3\r\nfoo\r\n"
+        );
         assert_eq!(enc(Frame::Bulk(Bytes::new())), b"$0\r\n\r\n");
     }
 
@@ -149,7 +153,9 @@ mod tests {
     fn multiple_frames_append_in_order() {
         let mut codec = RespCodec::new();
         let mut buf = BytesMut::new();
-        codec.encode(Frame::Simple("PONG".into()), &mut buf).unwrap();
+        codec
+            .encode(Frame::Simple("PONG".into()), &mut buf)
+            .unwrap();
         codec.encode(Frame::Integer(1), &mut buf).unwrap();
         assert_eq!(&buf[..], b"+PONG\r\n:1\r\n");
     }

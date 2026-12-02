@@ -15,7 +15,11 @@ async fn push_replies_with_the_list_length() {
     c.cmd(&["LPUSH", "l", "b"], ":2\r\n").await;
     c.cmd(&["RPUSH", "l", "c", "d", "e"], ":5\r\n").await;
     c.cmd(&["LPUSH", "l", "x", "y"], ":7\r\n").await;
-    c.cmd(&["LRANGE", "l", "0", "-1"], &bulk_array(&["y", "x", "b", "a", "c", "d", "e"])).await;
+    c.cmd(
+        &["LRANGE", "l", "0", "-1"],
+        &bulk_array(&["y", "x", "b", "a", "c", "d", "e"]),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -53,9 +57,21 @@ async fn set_overwrites_a_list() {
 async fn push_arity_errors() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
-    c.cmd(&["LPUSH"], "-ERR wrong number of arguments for 'lpush' command\r\n").await;
-    c.cmd(&["LPUSH", "k"], "-ERR wrong number of arguments for 'lpush' command\r\n").await;
-    c.cmd(&["RPUSH", "k"], "-ERR wrong number of arguments for 'rpush' command\r\n").await;
+    c.cmd(
+        &["LPUSH"],
+        "-ERR wrong number of arguments for 'lpush' command\r\n",
+    )
+    .await;
+    c.cmd(
+        &["LPUSH", "k"],
+        "-ERR wrong number of arguments for 'lpush' command\r\n",
+    )
+    .await;
+    c.cmd(
+        &["RPUSH", "k"],
+        "-ERR wrong number of arguments for 'rpush' command\r\n",
+    )
+    .await;
     // Nothing was created by the failed attempts.
     c.cmd(&["EXISTS", "k"], ":0\r\n").await;
 }
@@ -70,20 +86,39 @@ async fn llen_over_the_wire() {
     c.cmd(&["LLEN", "l"], ":3\r\n").await;
     c.cmd(&["SET", "s", "v"], OK).await;
     c.cmd(&["LLEN", "s"], WRONGTYPE).await;
-    c.cmd(&["LLEN"], "-ERR wrong number of arguments for 'llen' command\r\n").await;
-    c.cmd(&["LLEN", "a", "b"], "-ERR wrong number of arguments for 'llen' command\r\n").await;
+    c.cmd(
+        &["LLEN"],
+        "-ERR wrong number of arguments for 'llen' command\r\n",
+    )
+    .await;
+    c.cmd(
+        &["LLEN", "a", "b"],
+        "-ERR wrong number of arguments for 'llen' command\r\n",
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn lrange_follows_the_redis_reference_examples() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
-    c.cmd(&["RPUSH", "l", "one", "two", "three"], ":3\r\n").await;
-    c.cmd(&["LRANGE", "l", "0", "0"], &bulk_array(&["one"])).await;
-    c.cmd(&["LRANGE", "l", "-3", "2"], &bulk_array(&["one", "two", "three"])).await;
-    c.cmd(&["LRANGE", "l", "-100", "100"], &bulk_array(&["one", "two", "three"])).await;
+    c.cmd(&["RPUSH", "l", "one", "two", "three"], ":3\r\n")
+        .await;
+    c.cmd(&["LRANGE", "l", "0", "0"], &bulk_array(&["one"]))
+        .await;
+    c.cmd(
+        &["LRANGE", "l", "-3", "2"],
+        &bulk_array(&["one", "two", "three"]),
+    )
+    .await;
+    c.cmd(
+        &["LRANGE", "l", "-100", "100"],
+        &bulk_array(&["one", "two", "three"]),
+    )
+    .await;
     c.cmd(&["LRANGE", "l", "5", "10"], EMPTY_ARRAY).await;
-    c.cmd(&["LRANGE", "l", "-2", "-1"], &bulk_array(&["two", "three"])).await;
+    c.cmd(&["LRANGE", "l", "-2", "-1"], &bulk_array(&["two", "three"]))
+        .await;
     c.cmd(&["LRANGE", "l", "2", "1"], EMPTY_ARRAY).await;
 }
 
@@ -100,7 +135,11 @@ async fn lrange_returns_empty_and_binary_elements_intact() {
     let addr = start().await;
     let mut c = Client::connect(addr).await;
     c.cmd(&["RPUSH", "l", "", "a\r\nb"], ":2\r\n").await;
-    c.cmd(&["LRANGE", "l", "0", "-1"], "*2\r\n$0\r\n\r\n$4\r\na\r\nb\r\n").await;
+    c.cmd(
+        &["LRANGE", "l", "0", "-1"],
+        "*2\r\n$0\r\n\r\n$4\r\na\r\nb\r\n",
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -140,7 +179,13 @@ async fn concurrent_pushes_are_all_counted() {
     let mut lengths = Vec::new();
     for task in tasks {
         let reply = task.await.unwrap();
-        lengths.push(reply.trim_start_matches(':').trim_end().parse::<u32>().unwrap());
+        lengths.push(
+            reply
+                .trim_start_matches(':')
+                .trim_end()
+                .parse::<u32>()
+                .unwrap(),
+        );
     }
     lengths.sort_unstable();
     // The actor serializes pushes: lengths 1..=32 each appear exactly once.
