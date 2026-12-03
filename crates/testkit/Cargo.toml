@@ -13,6 +13,9 @@ mrc-node.workspace = true
 mrc-router.workspace = true
 bytes.workspace = true
 tokio.workspace = true
+# For common's RESP decoders (M4-G2): the proxy splits traffic into commands
+# and replies.
+tokio-util.workspace = true
 tracing.workspace = true
 
 [lints]

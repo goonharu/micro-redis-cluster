@@ -5,18 +5,29 @@
 //! given command, and [`Proxy::cut`] a connection: the caller sees it break,
 //! while the request bytes being held reach the target later, as a late copy
 //! of a message the caller will have sent again.
+//!
+//! For M4 (M4-G2) it can hold the reply to a named command anywhere on a
+//! connection ([`Proxy::hold_reply_to`]). It follows each connection's
+//! commands and replies with common's RESP decoders; callers send one
+//! request at a time, so the n-th reply answers the n-th command. Traffic
+//! that is not RESP passes untouched.
 
+use std::collections::VecDeque;
 use std::future::pending;
+use std::io;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use bytes::BytesMut;
+use mrc_common::resp::{ReplyCodec, RespCodec};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::tcp::{OwnedReadHalf, OwnedWriteHalf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::sleep;
+use tokio_util::codec::Decoder;
 
 use crate::within;
 
@@ -76,6 +87,7 @@ impl Proxy {
                 outbound.set_nodelay(true).unwrap();
                 let conn = Arc::new(Conn {
                     first: OnceLock::new(),
+                    unanswered: Mutex::new(Some(VecDeque::new())),
                     opened_at,
                     cuts: cuts.subscribe(),
                 });
@@ -119,6 +131,17 @@ impl Proxy {
             .send_modify(|state| state.commands.push(name));
     }
 
+    /// Hold the reply to every command named `name` (any case), wherever it
+    /// comes on a connection, until `release(Replies)`. Other replies on
+    /// other connections pass; on the same connection, later replies wait
+    /// behind it (M4-G2).
+    pub fn hold_reply_to(&self, name: &str) {
+        let name = name.to_ascii_lowercase();
+        self.replies
+            .0
+            .send_modify(|state| state.replies_to.push(name));
+    }
+
     /// Close the caller's side of every open connection: the caller sees the
     /// connection break. Request bytes held at that moment stay on the
     /// target's side and are delivered at the next `release(Requests)`, as a
@@ -142,6 +165,7 @@ impl Proxy {
         self.gate(direction).0.send_modify(|state| {
             state.mode = Mode::Pass;
             state.commands.clear();
+            state.replies_to.clear();
         });
     }
 
@@ -182,6 +206,9 @@ struct State {
     mode: Mode,
     /// Hold the connections whose first command is one of these (lower case).
     commands: Vec<String>,
+    /// Hold the reply to any command with one of these names (lower case;
+    /// replies only).
+    replies_to: Vec<String>,
     delay: Duration,
     /// How many connections are being held.
     held: usize,
@@ -202,6 +229,7 @@ impl Gate {
         self.0.send_modify(|state| {
             state.mode = Mode::Pass;
             state.commands.clear();
+            state.replies_to.clear();
             state.held = 0;
             state.releases += 1;
         });
@@ -231,6 +259,21 @@ impl Gate {
             sleep(delay).await;
         }
     }
+
+    /// Return once the reply to a command named `name` may go on.
+    async fn pass_reply_to(&self, name: &str) {
+        let mut state = self.0.subscribe();
+        let mut held_at = None;
+        self.0.send_modify(|state| {
+            if state.replies_to.iter().any(|c| c == name) {
+                state.held += 1;
+                held_at = Some(state.releases);
+            }
+        });
+        if let Some(held_at) = held_at {
+            state.wait_for(|s| s.releases > held_at).await.unwrap();
+        }
+    }
 }
 
 /// What both directions of one connection share.
@@ -239,6 +282,9 @@ struct Conn {
     /// The connection's first command name, lower case, once known (`None`
     /// if its first bytes were not a whole command).
     first: OnceLock<Option<String>>,
+    /// The names (lower case) of the commands sent to the target that have
+    /// no reply yet, oldest first; `None` once the requests are not RESP.
+    unanswered: Mutex<Option<VecDeque<String>>>,
     /// The proxy's cut count when the connection opened.
     opened_at: u64,
     cuts: watch::Receiver<u64>,
@@ -247,6 +293,41 @@ struct Conn {
 impl Conn {
     fn first(&self) -> Option<&str> {
         self.first.get().and_then(Option::as_deref)
+    }
+
+    /// Note the commands in `bytes`, about to go to the target. `codec` and
+    /// `parse` carry a command split across reads.
+    fn sending(&self, codec: &mut RespCodec, parse: &mut BytesMut, bytes: &[u8]) {
+        let mut unanswered = self.unanswered.lock().unwrap();
+        let Some(queue) = unanswered.as_mut() else {
+            return;
+        };
+        parse.extend_from_slice(bytes);
+        loop {
+            match codec.decode(parse) {
+                Ok(Some(args)) => {
+                    let name = args.first().map_or_else(String::new, |name| {
+                        String::from_utf8_lossy(name).to_ascii_lowercase()
+                    });
+                    queue.push_back(name);
+                }
+                Ok(None) => return,
+                Err(_) => break,
+            }
+        }
+        // Not RESP: nothing more is followed on this connection.
+        *unanswered = None;
+    }
+
+    /// The name of the command the next whole reply answers; `None` if
+    /// unknown.
+    fn answered(&self) -> Option<String> {
+        self.unanswered.lock().unwrap().as_mut()?.pop_front()
+    }
+
+    /// Whether this connection's commands can no longer be followed.
+    fn lost(&self) -> bool {
+        self.unanswered.lock().unwrap().is_none()
     }
 
     /// Resolve once the connection is cut; never, if the proxy is gone.
@@ -270,6 +351,7 @@ async fn forward_requests(
 ) {
     let mut from = Some(from);
     let mut buf = vec![0; 64 * 1024];
+    let (mut codec, mut parse) = (RespCodec::new(), BytesMut::new());
     while let Some(reader) = from.as_mut() {
         let read = tokio::select! {
             read = reader.read(&mut buf) => match read {
@@ -289,6 +371,8 @@ async fn forward_requests(
                 pass.await;
             }
         }
+        // Before the target can answer them.
+        conn.sending(&mut codec, &mut parse, &buf[..read]);
         if to.write_all(&buf[..read]).await.is_err() {
             break;
         }
@@ -302,6 +386,7 @@ async fn forward_requests(
 async fn forward_replies(mut from: OwnedReadHalf, to: OwnedWriteHalf, gate: Gate, conn: Arc<Conn>) {
     let mut to = Some(to);
     let mut buf = vec![0; 64 * 1024];
+    let mut frames = ReplyFrames::default();
     loop {
         let read = tokio::select! {
             read = from.read(&mut buf) => match read {
@@ -316,17 +401,77 @@ async fn forward_replies(mut from: OwnedReadHalf, to: OwnedWriteHalf, gate: Gate
         let Some(writer) = to.as_mut() else {
             continue;
         };
-        tokio::select! {
-            () = gate.pass(conn.first()) => {
-                if writer.write_all(&buf[..read]).await.is_err() {
-                    break;
-                }
-            }
-            () = conn.cut() => to = None,
+        let deliver = async {
+            gate.pass(conn.first()).await;
+            frames.deliver(&buf[..read], writer, &gate, &conn).await
+        };
+        let cut = tokio::select! {
+            delivered = deliver => match delivered {
+                Ok(()) => false,
+                Err(_) => break,
+            },
+            () = conn.cut() => true,
+        };
+        if cut {
+            to = None;
         }
     }
     if let Some(mut writer) = to {
         let _ = writer.shutdown().await;
+    }
+}
+
+/// One connection's replies, split into whole replies so that each can be
+/// held by the command it answers (M4-G2). A reply goes on only once it is
+/// whole; replies that are not RESP pass as they come.
+#[derive(Debug, Default)]
+struct ReplyFrames {
+    codec: ReplyCodec,
+    /// What the decoder has not consumed yet.
+    parse: BytesMut,
+    /// What has not gone to the caller yet: the same bytes as `parse`, plus
+    /// those of a reply the decoder is part-way through.
+    unsent: BytesMut,
+    /// Set once the replies or the commands could not be followed.
+    lost: bool,
+}
+
+impl ReplyFrames {
+    async fn deliver(
+        &mut self,
+        bytes: &[u8],
+        to: &mut OwnedWriteHalf,
+        gate: &Gate,
+        conn: &Conn,
+    ) -> io::Result<()> {
+        self.unsent.extend_from_slice(bytes);
+        self.lost |= conn.lost();
+        if !self.lost {
+            self.parse.extend_from_slice(bytes);
+            loop {
+                match self.codec.decode(&mut self.parse) {
+                    Ok(Some(_)) => {
+                        let whole = self.unsent.len() - self.parse.len();
+                        let reply = self.unsent.split_to(whole);
+                        if let Some(name) = conn.answered() {
+                            gate.pass_reply_to(&name).await;
+                        }
+                        to.write_all(&reply).await?;
+                    }
+                    Ok(None) => break,
+                    Err(_) => {
+                        self.lost = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if self.lost {
+            to.write_all(&self.unsent).await?;
+            self.unsent.clear();
+            self.parse.clear();
+        }
+        Ok(())
     }
 }
 

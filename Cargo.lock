@@ -296,6 +296,7 @@ dependencies = [
  "mrc-node",
  "mrc-router",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
