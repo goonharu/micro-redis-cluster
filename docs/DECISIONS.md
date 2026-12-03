@@ -334,6 +334,15 @@ The builder's M2 review found holes in the architect chat's D8-D12. Ruled by Goo
   2. If confirmed: the proxy keeps retrying its connect to the target (with a short backoff) instead of dropping the caller, so a transient failure looks like a slow network, which is the spec's failure model. Rejected: "refuse before accepting" (the OS completes the TCP handshake before `accept`, so the caller's connect succeeds anyway).
   3. Rewrite the sleep-based check at `routed_change.rs:102` (`done > 0 && done < 60` after 300ms) as a count/state check (test style rule above).
   4. Done when `routed_change` passes 15 runs under the same kind of load with 0 failures.
+- **M4-G7 (revises M4-G6's plan after item 1's evidence, decided 2026-12-03):** in 30 runs of `cargo test --workspace` plus 10 back-to-back `routed_change` runs, the proxy's own connect to its target never failed, but the G11 did not recur either, so the proxy hypothesis is neither confirmed nor ruled out: the cause of the G11 is UNKNOWN. Other failures seen: the line-102 sleep check (5 of 6) and a test client's connect to a router proxy timing out (`Os code 60`) under load (load ~3-4, ~3,100 sockets in TIME_WAIT, `somaxconn` 128). Possible real-world path to keep in mind (not proven): if a node's accept queue overflows, a router's connect may look successful and then be reset after a push is sent ("broke after sending", so G11 even in production). New plan, replacing M4-G6 items 2-4:
+  1. Commit the proxy's connect-failure counter and `warn!` (item 1 as built).
+  2. Item 3 now: rewrite the `routed_change.rs:102` sleep check as a count/state check.
+  3. OS check, no code: the tight `routed_change` loop with and without 35s gaps between runs (> 2x MSL, so TIME_WAIT clears), comparing failure rates; Goon checks whether `routed_change` ever failed in CI on Linux.
+  4. Add `tracing-subscriber` (already in the workspace) to `crates/testkit` NOW: a test-only subscriber using the test writer, so router, node and proxy debug logs print in a failing test's output (`cargo test` hides output of passing tests). A G11 is rare, so the logs must be in place before it recurs.
+  5. The retrying proxy (M4-G6 item 2) stays on hold unless the logs show the proxy caused a G11.
+  6. If a G11 recurs: STOP and report the failing message order from the logs before any fix.
+  7. Gate rule: any client-visible error (G11 or other) in an mrc-check gate run fails the gate and is investigated from the logs.
+  8. Done when `routed_change` passes 15 back-to-back runs and 5 runs of `cargo test --workspace` pass, all with 0 failures, or when a recurring failure has been explained and fixed.
 - **M4-G6 lesson (revises how D7e is run):** the "5 runs in a row" check for a new concurrency test runs the WHOLE workspace suite (`cargo test --workspace`) 5 times, not the test alone, because parallel load is what exposed this flake. Applies from step 5 onward and to the M4 merge.
 
 ## M3 clarifications (decided 2026-12-03, from the builder's M3 plan)

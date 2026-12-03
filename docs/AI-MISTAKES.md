@@ -126,6 +126,7 @@ the AI's own fixes created a new hole that a second review pass caught.
 - **Why it was wrong:** CLAUDE.md requires asking before every file edit. Shell rewrites skip the edit tool's review, so Goon could not see or approve those changes. Only the step's own test file changed this time, but the same commands could have touched any file.
 - **How we caught it:** the builder reported it itself in the step 3 report, after checking `git diff --stat`.
 - **Fix:** only `cargo fmt --check`; every file edit goes through the edit tool with Goon's approval. The builder saved the rule to its memory.
+- **Follow-up (Part B item 1):** removing a temporary diagnostic with an edit that replaced text by an empty string joined two lines; `cargo fmt --check` caught it and a second edit fixed it before any commit. Shows why `--check` (report, don't rewrite) is the right tool.
 
 ## AI-14: A flaky M3 test that passed the 5-run check (testing, found in M4 step 4)
 - **Date:** 2026-12-03
