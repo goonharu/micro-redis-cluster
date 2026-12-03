@@ -1,12 +1,14 @@
 //! Test-only helpers (D7b, D7c, M1 G4, M3-G12): a whole cluster as tasks in
 //! the test's own process, a TCP proxy that holds, delays or cuts traffic on
-//! command, and a fake coordinator whose ring the test sets.
+//! command, a fake coordinator whose ring the test sets, and a checked client
+//! workload.
 // Test code: a failed helper should fail the test (Mini 2 D3h).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 pub mod cluster;
 pub mod coordinator;
 pub mod proxy;
+pub mod workload;
 
 use std::future::Future;
 use std::time::Duration;

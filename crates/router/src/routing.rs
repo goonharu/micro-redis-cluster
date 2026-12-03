@@ -606,6 +606,11 @@ mod retry_tests {
 
     impl Scripted {
         async fn start(replies: Vec<Vec<u8>>) -> Self {
+            Self::start_slow(replies, Duration::ZERO).await
+        }
+
+        /// The same, waiting `delay` before each reply.
+        async fn start_slow(replies: Vec<Vec<u8>>, delay: Duration) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap().to_string();
             let seen: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
@@ -629,6 +634,7 @@ mod retry_tests {
                             if reply.is_empty() {
                                 return;
                             }
+                            tokio::time::sleep(delay).await;
                             if write.write_all(reply).await.is_err() {
                                 return;
                             }
@@ -949,5 +955,23 @@ mod retry_tests {
             Frame::Integer(2)
         );
         assert_eq!(c.seen(), vec![strings(&["EXISTS", &on_a, &on_b])]);
+    }
+
+    #[tokio::test]
+    async fn the_budget_starts_at_the_first_refusal_not_at_arrival_r7() {
+        // The refusal comes after longer than the whole budget (a parked
+        // request, or a paused router); the retry still gets its budget,
+        // which is long enough for a fetch and a retry on a loaded machine.
+        let budget = Duration::from_secs(2);
+        let a = Scripted::start_slow(
+            vec![raw("-MRCMOVED 2\r\n")],
+            budget + Duration::from_secs(1),
+        )
+        .await;
+        let b = Scripted::start(vec![raw(":1\r\n")]).await;
+        let coordinator = Scripted::start(vec![ring_reply(2, &[&b])]).await;
+        let router = Router::with_budget(&coordinator.addr, &ring(1, &[&a]), budget);
+        assert_eq!(run(&router, &["RPUSH", "k", "x"]).await, Frame::Integer(1));
+        assert_eq!((a.count(), b.count()), (1, 1));
     }
 }

@@ -2,9 +2,11 @@
 //! routers as tasks on OS-picked ports.
 
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use mrc_common::client::Client;
 use mrc_common::logging::role_span;
+use mrc_common::resp::Frame;
 use mrc_common::ring::Ring;
 use mrc_common::ring_info::RingInfo;
 use mrc_common::server::ServerConfig;
@@ -12,12 +14,16 @@ use mrc_common::session::Role;
 use mrc_router::routing::Router;
 use mrc_router::startup::fetch_ring;
 use tokio::net::TcpListener;
+use tokio::time::timeout;
 use tracing::Instrument;
 
 use crate::LIMIT;
 use crate::proxy::Proxy;
 
 const VNODES: u32 = 100;
+
+/// How long one membership change may take in a test.
+const CHANGE_LIMIT: Duration = Duration::from_secs(60);
 
 /// A storage node behind a proxy.
 #[derive(Debug)]
@@ -85,6 +91,46 @@ impl Cluster {
     pub fn owner(&self, key: &str) -> usize {
         let id = self.ring.owner(key.as_bytes()).unwrap();
         self.nodes.iter().position(|n| n.id() == **id).unwrap()
+    }
+
+    /// Start a fresh node and add it through the coordinator, as
+    /// `cluster-ctl add-node` does; returns once the change has finished,
+    /// with the new node's number.
+    pub async fn add_node(&mut self) -> usize {
+        self.add(start_node().await).await
+    }
+
+    /// Add `node`, already started (see [`start_node`]), through the
+    /// coordinator; returns once the change has finished, with its number.
+    pub async fn add(&mut self, node: Node) -> usize {
+        self.change("MRC.ADDNODE", &node.id()).await;
+        self.nodes.push(node);
+        self.refresh_ring();
+        self.nodes.len() - 1
+    }
+
+    /// Remove node number `node` through the coordinator, as
+    /// `cluster-ctl remove-node` does; returns once the change has finished,
+    /// with the node, still running (it can be stopped with its proxy).
+    pub async fn remove_node(&mut self, node: usize) -> Node {
+        self.change("MRC.REMOVENODE", &self.nodes[node].id()).await;
+        let removed = self.nodes.remove(node);
+        self.refresh_ring();
+        removed
+    }
+
+    async fn change(&self, command: &str, addr: &str) {
+        let mut c = Client::connect(self.coordinator).await.unwrap();
+        let args = vec![command.to_owned(), addr.to_owned()];
+        let reply = timeout(CHANGE_LIMIT, c.command(args)).await;
+        let reply = reply.expect("the change never finished").unwrap();
+        assert_eq!(reply, Frame::Simple("OK".into()), "{command} {addr}");
+    }
+
+    /// The ring `owner` answers with: the members now.
+    fn refresh_ring(&mut self) {
+        let ids: Vec<String> = self.nodes.iter().map(Node::id).collect();
+        self.ring = Ring::new(ids.iter().map(String::as_str), VNODES);
     }
 
     /// Keys owned by node number `node`, without end.
