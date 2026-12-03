@@ -11,6 +11,7 @@ use tokio::net::TcpStream;
 use tracing::error;
 
 use crate::actor::{self, NodeHandle};
+use crate::state::Snapshot;
 
 /// Serve one connection until it ends.
 pub(crate) async fn handle(id: u64, stream: TcpStream, node: NodeHandle, addr: Arc<str>) {
@@ -25,27 +26,43 @@ async fn answer(id: u64, node: &NodeHandle, addr: &str, request: Request) -> Fra
         Request::Data(command) => actor::call(node, command)
             .await
             .unwrap_or_else(|| actor_gone(id)),
-        Request::Internal(Internal::Info) => match actor::key_count(node).await {
-            Some(keys) => info(addr, keys),
+        Request::Internal(Internal::Info) => match actor::snapshot(node).await {
+            Some(snapshot) => info(addr, &snapshot),
             None => actor_gone(id),
         },
-        // The session rules accept these only at the coordinator.
-        Request::Internal(Internal::Ring | Internal::Status) => {
-            error!(id, "coordinator command accepted by a node");
-            Frame::Error("ERR internal error: not a coordinator".into())
-        }
+        Request::Internal(Internal::SetRing(push)) => actor::set_ring(node, push)
+            .await
+            .unwrap_or_else(|| actor_gone(id)),
+        Request::Internal(Internal::Prepare(push)) => actor::prepare(node, push)
+            .await
+            .unwrap_or_else(|| actor_gone(id)),
+        Request::Internal(Internal::Export(request)) => actor::export(node, request)
+            .await
+            .unwrap_or_else(|| actor_gone(id)),
+        Request::Internal(Internal::Import(request)) => actor::import(node, request)
+            .await
+            .unwrap_or_else(|| actor_gone(id)),
+        // Coordinator commands: the session rules never let them through here.
+        Request::Internal(other) => not_handled(id, other.name()),
     }
 }
 
-/// The node's `MRC.INFO` reply (D6d). Epoch 0: a node has no ring yet (M1 G10).
-fn info(addr: &str, keys: usize) -> Frame {
+/// The node's `MRC.INFO` reply (D6d): an empty ID and epoch 0 until the first
+/// `MRC.SETRING` (D8).
+fn info(addr: &str, snapshot: &Snapshot) -> Frame {
     Info {
         role: Role::Node,
         addr,
-        epoch: 0,
-        keys: Some(keys),
+        id: Some(snapshot.id.as_deref().unwrap_or("")),
+        epoch: snapshot.epoch,
+        keys: Some(snapshot.keys),
     }
     .to_frame()
+}
+
+fn not_handled(id: u64, command: &str) -> Frame {
+    error!(id, command, "internal command not handled by a node");
+    Frame::Error(format!("ERR internal error: {command} is not handled by a node").into())
 }
 
 fn actor_gone(id: u64) -> Frame {

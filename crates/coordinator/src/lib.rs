@@ -1,4 +1,9 @@
-//! Micro-Redis Cluster coordinator: keeps the authoritative ring. In M1 the
-//! ring is fixed at epoch 1 (D5f).
+//! Micro-Redis Cluster coordinator: keeps the authoritative ring and tells
+//! the storage nodes about it (D8).
 
+pub mod change;
+pub mod copy;
+pub mod link;
 pub mod server;
+pub mod startup;
+pub mod validate;

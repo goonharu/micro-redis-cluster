@@ -31,14 +31,22 @@ fn refused(args: &[&str]) -> String {
     String::from_utf8_lossy(&stdout).into_owned() + &String::from_utf8_lossy(&stderr)
 }
 
-/// Start a coordinator in this process.
+/// Start a node and a coordinator over it in this process. The coordinator
+/// publishes its ring once the node has installed it (D8).
 async fn start_coordinator() -> String {
+    let node = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let node_id = node.local_addr().unwrap().to_string();
+    let ring = RingInfo::new(1, 100, vec![node_id.as_str().into()]).unwrap();
+    tokio::spawn(async move {
+        mrc_node::server::run(node, &node_id, ServerConfig::default()).await;
+    });
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
-    let ring = RingInfo::new(1, 100, vec!["127.0.0.1:7001".into()]).unwrap();
     let id = addr.clone();
     tokio::spawn(async move {
-        mrc_coordinator::server::run(listener, &id, ring, ServerConfig::default()).await;
+        mrc_coordinator::server::run(listener, &id, ring, ServerConfig::default())
+            .await
+            .unwrap();
     });
     addr
 }

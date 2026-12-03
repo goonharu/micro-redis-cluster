@@ -97,3 +97,137 @@ async fn delayed_traffic_arrives_late() {
     expect(&mut b, "slow").await;
     assert!(start.elapsed() >= delay);
 }
+
+// --- M3-G12: holds chosen by the first command, and cut() ---
+
+const RING: &str = "*1\r\n$8\r\nMRC.RING\r\n";
+const PING: &str = "*1\r\n$4\r\nPING\r\n";
+
+/// The caller's side has been closed: reading gives EOF or an error.
+async fn expect_closed(stream: &mut TcpStream) {
+    let read = within(stream.read(&mut [0; 16])).await;
+    assert!(matches!(read, Ok(0) | Err(_)), "{read:?}");
+}
+
+#[tokio::test]
+async fn a_command_hold_stalls_only_connections_that_begin_with_it() {
+    let (proxy, server) = setup().await;
+    proxy.hold_command(Requests, "mrc.ring");
+    let (mut a1, mut b1) = connect(&proxy, &server).await;
+    let (mut a2, mut b2) = connect(&proxy, &server).await;
+    a1.write_all(RING.as_bytes()).await.unwrap();
+    proxy.wait_held(Requests).await;
+    // Another connection, beginning with something else, flows.
+    a2.write_all(PING.as_bytes()).await.unwrap();
+    expect(&mut b2, PING).await;
+    a2.write_all(RING.as_bytes()).await.unwrap();
+    expect(&mut b2, RING).await;
+    assert_nothing_arrived(&b1);
+
+    proxy.release(Requests);
+    expect(&mut b1, RING).await;
+    // The rule is gone with the release.
+    let (mut a3, mut b3) = connect(&proxy, &server).await;
+    a3.write_all(RING.as_bytes()).await.unwrap();
+    expect(&mut b3, RING).await;
+}
+
+#[tokio::test]
+async fn a_command_hold_on_replies_holds_that_connections_replies() {
+    let (proxy, server) = setup().await;
+    proxy.hold_command(Replies, "PING");
+    let (mut a1, mut b1) = connect(&proxy, &server).await;
+    let (mut a2, mut b2) = connect(&proxy, &server).await;
+    a1.write_all(PING.as_bytes()).await.unwrap();
+    expect(&mut b1, PING).await;
+    a2.write_all(RING.as_bytes()).await.unwrap();
+    expect(&mut b2, RING).await;
+    b1.write_all(b"+PONG\r\n").await.unwrap();
+    proxy.wait_held(Replies).await;
+    b2.write_all(b"*0\r\n").await.unwrap();
+    expect(&mut a2, "*0\r\n").await;
+    assert_nothing_arrived(&a1);
+    proxy.release(Replies);
+    expect(&mut a1, "+PONG\r\n").await;
+}
+
+#[tokio::test]
+async fn a_cut_closes_the_callers_side_and_the_held_request_arrives_later() {
+    let (proxy, server) = setup().await;
+    let (mut a, mut b) = connect(&proxy, &server).await;
+    proxy.hold(Requests);
+    a.write_all(b"late copy").await.unwrap();
+    proxy.wait_held(Requests).await;
+    proxy.cut();
+    // The caller sees its connection break at once...
+    expect_closed(&mut a).await;
+    assert_nothing_arrived(&b);
+    // ...and the target gets the request only when the test says so, then
+    // the end of the connection. Its reply goes nowhere.
+    proxy.release(Requests);
+    expect(&mut b, "late copy").await;
+    let _ = b.write_all(b"+OK\r\n").await;
+    assert_eq!(within(b.read(&mut [0; 16])).await.unwrap(), 0);
+
+    // A connection opened after the cut is not cut.
+    let (mut a, mut b) = connect(&proxy, &server).await;
+    a.write_all(b"fresh").await.unwrap();
+    expect(&mut b, "fresh").await;
+    b.write_all(b"reply").await.unwrap();
+    expect(&mut a, "reply").await;
+}
+
+#[tokio::test]
+async fn a_cut_with_nothing_held_closes_both_sides() {
+    let (proxy, server) = setup().await;
+    let (mut a, mut b) = connect(&proxy, &server).await;
+    a.write_all(b"sent").await.unwrap();
+    expect(&mut b, "sent").await;
+    proxy.cut();
+    expect_closed(&mut a).await;
+    assert_eq!(within(b.read(&mut [0; 16])).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn a_cut_drops_a_held_reply() {
+    let (proxy, server) = setup().await;
+    let (mut a, mut b) = connect(&proxy, &server).await;
+    proxy.hold(Replies);
+    b.write_all(b"lost").await.unwrap();
+    proxy.wait_held(Replies).await;
+    proxy.cut();
+    expect_closed(&mut a).await;
+    proxy.release(Replies);
+    // The target is not blocked: it can still write, and sees the end.
+    let _ = b.write_all(b"more").await;
+    assert_eq!(within(b.read(&mut [0; 16])).await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn hold_no_more_lets_new_traffic_pass_and_keeps_what_is_held() {
+    let (proxy, server) = setup().await;
+    proxy.hold_command(Requests, "mrc.ring");
+    let (mut a1, mut b1) = connect(&proxy, &server).await;
+    a1.write_all(RING.as_bytes()).await.unwrap();
+    proxy.wait_held(Requests).await;
+    proxy.hold_no_more(Requests);
+    // A new connection with the same first command passes now.
+    let (mut a2, mut b2) = connect(&proxy, &server).await;
+    a2.write_all(RING.as_bytes()).await.unwrap();
+    expect(&mut b2, RING).await;
+    assert_nothing_arrived(&b1);
+    proxy.release(Requests);
+    expect(&mut b1, RING).await;
+}
+
+#[tokio::test]
+async fn stop_closes_open_and_new_connections() {
+    let (proxy, server) = setup().await;
+    let (mut a, _b) = connect(&proxy, &server).await;
+    proxy.stop();
+    let mut buf = [0; 1];
+    assert_eq!(within(a.read(&mut buf)).await.unwrap(), 0);
+    let mut late = TcpStream::connect(proxy.addr()).await.unwrap();
+    let _ = late.write_all(RING.as_bytes()).await;
+    assert!(matches!(within(late.read(&mut buf)).await, Ok(0) | Err(_)));
+}

@@ -2,13 +2,15 @@
 // Allowed in test files only (Mini 2 D3h).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
 use mrc_common::client::Client;
 use mrc_common::command;
+use mrc_common::info::NodeInfo;
 use mrc_common::resp::Frame;
 use mrc_common::ring::Ring;
 use mrc_common::ring_info::RingInfo;
@@ -69,7 +71,21 @@ async fn start_nodes(count: usize) -> Vec<String> {
 
 fn router(addrs: &[String]) -> Router {
     let members = addrs.iter().map(|addr| addr.as_str().into()).collect();
-    Router::new(&RingInfo::new(1, VNODES, members).unwrap())
+    Router::new("127.0.0.1:1", &RingInfo::new(1, VNODES, members).unwrap())
+}
+
+/// Give every reachable node of `addrs` the ring of all of them, at epoch 1,
+/// as the coordinator would (D8), so each owns its keys; then a router.
+async fn cluster(addrs: &[String]) -> Router {
+    let mut sorted = addrs.to_vec();
+    sorted.sort();
+    for addr in addrs.iter().filter(|addr| *addr != REFUSING) {
+        let mut push: Vec<String> = ["MRC.SETRING", addr, "1", "100"].map(String::from).to_vec();
+        push.extend(sorted.iter().cloned());
+        let mut c = Client::connect(addr.as_str()).await.unwrap();
+        assert_eq!(within(c.command(push)).await.unwrap(), Frame::Integer(1));
+    }
+    router(addrs)
 }
 
 fn ring(addrs: &[String]) -> Ring {
@@ -92,7 +108,7 @@ async fn run(router: &Router, parts: &[&str]) -> Frame {
 
 #[tokio::test]
 async fn every_data_command_is_routed() {
-    let router = router(&start_nodes(3).await);
+    let router = cluster(&start_nodes(3).await).await;
     assert_eq!(router.epoch(), 1);
     for i in 0..20 {
         let (s, l) = (format!("s{i}"), format!("l{i}"));
@@ -116,27 +132,28 @@ async fn every_data_command_is_routed() {
 #[tokio::test]
 async fn a_key_lives_on_its_owner_and_nowhere_else() {
     let addrs = start_nodes(3).await;
-    let (router, ring) = (router(&addrs), ring(&addrs));
-    let mut used = HashSet::new();
+    let (router, ring) = (cluster(&addrs).await, ring(&addrs));
+    let mut owned: HashMap<String, i64> = HashMap::new();
     for i in 0..100 {
         let key = format!("k{i}");
         assert_eq!(run(&router, &["SET", &key, "v"]).await, ok());
-        let owner = ring.owner(key.as_bytes()).unwrap();
-        used.insert(owner.clone());
-        for addr in &addrs {
-            let mut node = Client::connect(addr.as_str()).await.unwrap();
-            let found = within(node.command(args(&["EXISTS", &key]))).await.unwrap();
-            let expected = i64::from(**owner == **addr);
-            assert_eq!(found, Frame::Integer(expected), "{key} on {addr}");
-        }
+        let owner = ring.owner(key.as_bytes()).unwrap().to_string();
+        *owned.entry(owner).or_default() += 1;
     }
-    assert_eq!(used.len(), 3, "the keys should reach every node");
+    assert_eq!(owned.len(), 3, "the keys should reach every node");
+    // A non-owner refuses to say (D9), so count what each node holds.
+    for addr in &addrs {
+        let mut node = Client::connect(addr.as_str()).await.unwrap();
+        let info = within(node.command(args(&["MRC.INFO"]))).await.unwrap();
+        let held = NodeInfo::from_frame(&info).unwrap().keys;
+        assert_eq!(held, owned[addr], "{addr}");
+    }
 }
 
 #[tokio::test]
 async fn exists_is_split_and_summed_and_counts_repeats_s7() {
     let addrs = start_nodes(3).await;
-    let router = router(&addrs);
+    let router = cluster(&addrs).await;
     let [a, b, c] = [0, 1, 2].map(|i| key_on(&addrs, &addrs[i]));
     assert_eq!(
         run(&router, &["EXISTS", &a, &b, &c]).await,
@@ -158,7 +175,7 @@ async fn exists_is_split_and_summed_and_counts_repeats_s7() {
 
 #[tokio::test]
 async fn a_nodes_own_errors_reach_the_client() {
-    let router = router(&start_nodes(3).await);
+    let router = cluster(&start_nodes(3).await).await;
     run(&router, &["SET", "s", "v"]).await;
     assert_eq!(run(&router, &["RPUSH", "s", "x"]).await, err(WRONGTYPE));
     assert_eq!(run(&router, &["LLEN", "s"]).await, err(WRONGTYPE));
@@ -166,29 +183,43 @@ async fn a_nodes_own_errors_reach_the_client() {
 }
 
 #[tokio::test]
-async fn only_an_unreachable_nodes_keys_fail_g11() {
+async fn only_an_unreachable_nodes_keys_wait_d11a() {
+    // M1 answered these at once with the G11 error. Since M3 a command that
+    // never reached its node is retried within its 20s budget (D11a, D11c);
+    // the budget's end is tested in the router's unit tests. What still
+    // holds: the other node's keys are unaffected.
     let dead = REFUSING.to_string();
     let live = start_node().await;
     let addrs = [live.clone(), dead.clone()];
-    let router = router(&addrs);
+    let router = Arc::new(cluster(&addrs).await);
     let (good, bad) = (key_on(&addrs, &live), key_on(&addrs, &dead));
 
-    assert_eq!(
-        run(&router, &["SET", &bad, "v"]).await,
-        err(NODE_UNAVAILABLE)
-    );
-    assert_eq!(
-        run(&router, &["RPUSH", &bad, "v"]).await,
-        err(NODE_UNAVAILABLE)
-    );
+    let waiting: Vec<_> = [
+        vec!["SET", &bad, "v"],
+        vec!["RPUSH", &bad, "v"],
+        vec!["EXISTS", &good, &bad],
+        vec!["EXISTS", &bad, &good],
+    ]
+    .into_iter()
+    .map(|parts| {
+        let command = command::parse(&args(&parts)).unwrap();
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.execute(command).await })
+    })
+    .collect();
+
     assert_eq!(run(&router, &["SET", &good, "v"]).await, ok());
     assert_eq!(run(&router, &["GET", &good]).await, bulk("v"));
-    // Part of a sum is no answer.
-    for keys in [[&good, &bad], [&bad, &good]] {
-        let parts = ["EXISTS", keys[0], keys[1]];
-        assert_eq!(run(&router, &parts).await, err(NODE_UNAVAILABLE));
-    }
     assert_eq!(run(&router, &["EXISTS", &good]).await, Frame::Integer(1));
+    for task in &waiting {
+        assert!(
+            !task.is_finished(),
+            "answered although its node is unreachable"
+        );
+    }
+    for task in waiting {
+        task.abort();
+    }
 }
 
 #[tokio::test]

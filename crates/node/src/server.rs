@@ -15,7 +15,7 @@ pub async fn run(listener: TcpListener, addr: &str, config: ServerConfig) {
     let addr: Arc<str> = addr.into();
     // The actor lives as long as this loop; connections get clones of its
     // handle.
-    let node = actor::spawn();
+    let node = actor::spawn(Arc::clone(&addr));
     mrc_common::server::run(listener, config, |id, stream| {
         connection::handle(id, stream, node.clone(), Arc::clone(&addr))
     })

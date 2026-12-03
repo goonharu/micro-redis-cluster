@@ -253,6 +253,7 @@ dependencies = [
 name = "mrc-coordinator"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "clap",
  "futures-util",
  "mrc-common",

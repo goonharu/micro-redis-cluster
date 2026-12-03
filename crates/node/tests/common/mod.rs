@@ -24,15 +24,32 @@ pub const WRONGTYPE: &str =
     "-WRONGTYPE Operation against a key holding the wrong kind of value\r\n";
 pub const NOT_INT: &str = "-ERR value is not an integer or out of range\r\n";
 
-/// Start a node with `config` on an OS-picked port; return its address.
-pub async fn start_with(config: ServerConfig) -> SocketAddr {
+/// Start a fresh node with `config` on an OS-picked port: no ring, so it
+/// owns nothing yet (D9). Return its address.
+pub async fn start_bare_with(config: ServerConfig) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move { server::run(listener, &addr.to_string(), config).await });
     addr
 }
 
-/// Start a node with the default config.
+/// Start a fresh node with the default config: no ring.
+pub async fn start_bare() -> SocketAddr {
+    start_bare_with(ServerConfig::default()).await
+}
+
+/// Start a node with `config` that owns every key: its ring, at epoch 1, has
+/// it as the only member.
+pub async fn start_with(config: ServerConfig) -> SocketAddr {
+    let addr = start_bare_with(config).await;
+    let id = addr.to_string();
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["MRC.SETRING", &id, "1", "100", &id], ":1\r\n")
+        .await;
+    addr
+}
+
+/// Start a node with the default config that owns every key.
 pub async fn start() -> SocketAddr {
     start_with(ServerConfig::default()).await
 }

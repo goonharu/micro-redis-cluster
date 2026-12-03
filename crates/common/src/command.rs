@@ -55,6 +55,19 @@ pub enum Command {
 }
 
 impl Command {
+    /// Every key the command touches, in order, repeats included: what a
+    /// node checks ownership of (D9a) and a router routes by.
+    pub fn keys(&self) -> &[Bytes] {
+        match self {
+            Self::Get { key }
+            | Self::Set { key, .. }
+            | Self::Push { key, .. }
+            | Self::Llen { key }
+            | Self::Lrange { key, .. } => std::slice::from_ref(key),
+            Self::Exists { keys } => keys,
+        }
+    }
+
     /// The command as arguments, name first: what a router sends to a node.
     /// Parsing them gives the same command back.
     pub fn into_args(self) -> Vec<Bytes> {
@@ -490,5 +503,21 @@ mod tests {
         };
         // Prefix + at most 128 echoed bytes (+ quoting overhead, lossy UTF-8 slack).
         assert!(msg.len() < 400, "{}", msg.len());
+    }
+
+    #[test]
+    fn keys_are_every_key_in_order_with_repeats() {
+        for (parts, keys) in [
+            (&["GET", "a"][..], &["a"][..]),
+            (&["SET", "a", "v"], &["a"]),
+            (&["RPUSH", "a", "x", "y"], &["a"]),
+            (&["LPUSH", "a", "x"], &["a"]),
+            (&["LLEN", "a"], &["a"]),
+            (&["LRANGE", "a", "0", "-1"], &["a"]),
+            (&["EXISTS", "b", "a", "b"], &["b", "a", "b"]),
+        ] {
+            let command = parse(&args(parts)).unwrap();
+            assert_eq!(command.keys(), args(keys), "{parts:?}");
+        }
     }
 }

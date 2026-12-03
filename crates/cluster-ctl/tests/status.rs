@@ -49,7 +49,10 @@ async fn status_shows_the_epoch_and_every_nodes_keys_d6c() {
     let coordinator = cluster.coordinator.to_string();
 
     let text = stdout(&ctl(&coordinator, &["status"]).await);
-    assert!(text.starts_with("epoch:  1\nchange: none\n"), "{text}");
+    assert!(
+        text.starts_with("epoch:  1\nchange: none\nlast:   none\n"),
+        "{text}"
+    );
     for (node, keys) in cluster.nodes.iter().zip(&counts) {
         let line = text.lines().find(|line| line.starts_with(&node.id()));
         let shown = line.and_then(|line| line.split_whitespace().last());
@@ -66,7 +69,7 @@ async fn status_shows_the_epoch_and_every_nodes_keys_d6c() {
         .collect();
     assert_eq!(
         status,
-        json!({ "epoch": 1, "nodes": nodes, "change": null })
+        json!({ "epoch": 1, "nodes": nodes, "change": null, "last": null })
     );
 }
 

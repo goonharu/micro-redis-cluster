@@ -37,14 +37,16 @@ async fn answer(id: u64, router: &Router, addr: &str, request: Request) -> Frame
         Request::Internal(Internal::Info) => Info {
             role: Role::Router,
             addr,
+            id: None,
             epoch: router.epoch(),
             keys: None,
         }
         .to_frame(),
-        // The session rules accept these only at the coordinator.
-        Request::Internal(Internal::Ring | Internal::Status) => {
-            error!(id, "coordinator command accepted by a router");
-            Frame::Error("ERR internal error: not a coordinator".into())
+        // The session rules let no other internal command through to a router.
+        Request::Internal(other) => {
+            let command = other.name();
+            error!(id, command, "internal command accepted by a router");
+            Frame::Error(format!("ERR internal error: {command} is not handled by a router").into())
         }
     }
 }

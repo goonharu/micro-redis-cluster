@@ -39,7 +39,8 @@ pub async fn fetch_ring(coordinator: &str, limit: Duration) -> Result<RingInfo, 
     }
 }
 
-async fn fetch_once(coordinator: &str) -> Result<RingInfo, String> {
+/// One `MRC.RING`, on a new connection.
+pub(crate) async fn fetch_once(coordinator: &str) -> Result<RingInfo, String> {
     let mut client = Client::connect(coordinator)
         .await
         .map_err(|err| format!("cannot connect: {err}"))?;
@@ -60,7 +61,9 @@ mod tests {
 
     const REQUEST: &[u8] = b"*1\r\n$8\r\nMRC.RING\r\n";
     const GOOD: &[u8] = b"*3\r\n:1\r\n:100\r\n*1\r\n$14\r\n127.0.0.1:7001\r\n";
-    const SHORT: Duration = Duration::from_millis(500);
+    /// Long enough for a refused connect or a bad reply to come back even
+    /// on a loaded machine.
+    const SHORT: Duration = Duration::from_secs(2);
     /// Refuses connections at once: no test can be given this port, and nothing
     /// listens on it. (A port that is bound but not listening is not refused on
     /// macOS; connecting to it times out after about 8s.)

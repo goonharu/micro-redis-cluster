@@ -94,7 +94,7 @@ fn the_advertised_address_and_pid_are_reported_g9_g16() {
     c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     c.write_all(b"*1\r\n$8\r\nMRC.INFO\r\n").unwrap();
     let text = format!(
-        "role:node\r\naddr:node.example:7001\r\nepoch:0\r\npid:{}\r\nkeys:0\r\n",
+        "role:node\r\naddr:node.example:7001\r\nid:\r\nepoch:0\r\npid:{}\r\nkeys:0\r\n",
         node.0.id()
     );
     let expected = format!("${}\r\n{text}\r\n", text.len());

@@ -44,14 +44,14 @@ launch() {
     echo "started $1 on $MRC_HOST:$2 (pid $PID)"
 }
 
+# Nodes first: the coordinator pushes them the first ring and publishes it
+# only once every node has installed it (D8). Routers last: they fetch it.
 members=()
 for port in $NODES; do
+    launch node "$port" --advertise "$MRC_HOST:$port"
     members+=(--node "$MRC_HOST:$port")
 done
 launch coordinator "$COORDINATOR" "${members[@]}"
-for port in $NODES; do
-    launch node "$port" --advertise "$MRC_HOST:$port"
-done
 for port in $ROUTERS; do
     launch router "$port" --advertise "$MRC_HOST:$port" \
         --coordinator "$MRC_HOST:$COORDINATOR"

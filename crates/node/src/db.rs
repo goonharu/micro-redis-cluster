@@ -11,14 +11,10 @@ use std::collections::{HashMap, VecDeque};
 use bytes::Bytes;
 use mrc_common::command::{Command, Side};
 use mrc_common::resp::Frame;
-
-/// What a key holds (Mini 2 D6b).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
-    String(Bytes),
-    /// Never empty: no command leaves an empty list behind (Mini 2 D2b).
-    List(VecDeque<Bytes>),
-}
+/// What a key holds (Mini 2 D6b): the same type a key moves as (EXPORT and
+/// IMPORT, D10), so a value is copied as it is. Never an empty list: no
+/// command leaves one behind (Mini 2 D2b).
+pub use mrc_common::transfer::Value;
 
 /// Error text for an operation against the wrong kind of value. Only the node
 /// knows a key's type, so this string lives here, not in `mrc-common`.
@@ -52,6 +48,28 @@ impl Db {
     /// How many keys the node holds.
     pub fn key_count(&self) -> usize {
         self.data.len()
+    }
+
+    /// Every key the node holds, in no particular order.
+    pub fn keys(&self) -> impl Iterator<Item = &Bytes> {
+        self.data.keys()
+    }
+
+    /// Store `key` with a whole `value`, replacing whatever it held (IMPORT,
+    /// D10 step 3). A list value is never empty (Mini 2 D2b): the wire
+    /// formats refuse one.
+    pub fn store(&mut self, key: Bytes, value: Value) {
+        self.data.insert(key, value);
+    }
+
+    /// Delete `key` (a source's drop, D10 step 6). Whether it existed.
+    pub fn remove(&mut self, key: &[u8]) -> bool {
+        self.data.remove(key).is_some()
+    }
+
+    /// The whole value of `key`, if it exists.
+    pub fn value(&self, key: &[u8]) -> Option<&Value> {
+        self.data.get(key)
     }
 
     fn get(&self, key: &Bytes) -> Frame {
