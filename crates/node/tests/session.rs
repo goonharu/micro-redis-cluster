@@ -128,3 +128,39 @@ async fn other_internal_commands_are_unknown_to_a_node() {
             .await;
     }
 }
+
+#[tokio::test]
+async fn setring_installs_a_ring_that_mrc_info_shows_d8() {
+    let addr = start().await;
+    let id = addr.to_string();
+    let other = "127.0.0.1:1";
+    let pid = std::process::id();
+    let info = |id: &str, epoch: i64| {
+        let text = format!(
+            "role:node\r\naddr:{addr}\r\nid:{id}\r\nepoch:{epoch}\r\npid:{pid}\r\nkeys:0\r\n"
+        );
+        format!("${}\r\n{text}\r\n", text.len())
+    };
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["MRC.INFO"], &info("", 0)).await;
+    c.cmd(&["MRC.SETRING", &id, "2", "100", other, &id], ":2\r\n")
+        .await;
+    c.cmd(&["MRC.INFO"], &info(&id, 2)).await;
+    // Older: no change; the reply is the node's epoch.
+    c.cmd(&["mrc.setring", &id, "1", "100", &id], ":2\r\n")
+        .await;
+    // Another ID: refused, no change.
+    c.cmd(
+        &["MRC.SETRING", other, "3", "100", other],
+        &format!("-ERR mrc id is {id}, not {other}\r\n"),
+    )
+    .await;
+    c.cmd(&["MRC.INFO"], &info(&id, 2)).await;
+    // Malformed: answered by the session rules.
+    c.cmd(
+        &["MRC.SETRING", &id, "3", "100"],
+        "-ERR wrong number of arguments for 'mrc.setring' command\r\n",
+    )
+    .await;
+    c.cmd(&["MRC.INFO"], &info(&id, 2)).await;
+}
