@@ -7,6 +7,7 @@
 //! `stuck: <reason>`, never rolled back (R4, D12e). Every message is
 //! idempotent, so sending it again is always safe.
 
+use std::collections::HashMap;
 use std::io;
 use std::time::Duration;
 
@@ -22,6 +23,20 @@ use tracing::{debug, error, info, warn};
 const FIRST_BACKOFF: Duration = Duration::from_millis(50);
 /// Longest pause between attempts (D12e).
 const MAX_BACKOFF: Duration = Duration::from_secs(1);
+
+/// One link per node, for the coordinator's own work on nodes (M3-G9: one
+/// connection per node), each opened when first needed.
+#[derive(Debug, Default)]
+pub struct Links(HashMap<NodeId, NodeLink>);
+
+impl Links {
+    /// The link to `node`.
+    pub fn to(&mut self, node: &NodeId) -> &mut NodeLink {
+        self.0
+            .entry(node.clone())
+            .or_insert_with(|| NodeLink::new(node.clone()))
+    }
+}
 
 /// A connection to one node, opened when first needed and reopened after any
 /// failure.
