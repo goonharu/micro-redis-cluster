@@ -34,12 +34,21 @@ pub enum Request {
         push: RingPush,
         reply: oneshot::Sender<Frame>,
     },
+    /// `MRC.PREPARE` (step 1): freeze the keys that will move away.
+    Prepare {
+        push: RingPush,
+        reply: oneshot::Sender<Frame>,
+    },
     /// The node's ID, epoch and key count, for `MRC.INFO` (D6d).
     Info { reply: oneshot::Sender<Snapshot> },
 }
 
 /// Handle to the node's actor. Cloning is cheap; every connection holds one.
 pub type NodeHandle = mpsc::Sender<Request>;
+
+/// The node's state as the actor holds it: a parked command waits as the
+/// channel its reply goes back on.
+type State = NodeState<oneshot::Sender<Frame>>;
 
 /// Spawn the actor of a fresh, empty node that advertises `advertise`, and
 /// return its handle. The actor stops when every handle has been dropped.
@@ -50,7 +59,7 @@ pub fn spawn(advertise: NodeId) -> NodeHandle {
 }
 
 /// The actor loop: one request at a time, in arrival order.
-async fn run(mut mailbox: mpsc::Receiver<Request>, mut node: NodeState) {
+async fn run(mut mailbox: mpsc::Receiver<Request>, mut node: State) {
     while let Some(request) = mailbox.recv().await {
         handle(&mut node, request);
     }
@@ -59,15 +68,36 @@ async fn run(mut mailbox: mpsc::Receiver<Request>, mut node: NodeState) {
 
 /// Handle one request. Synchronous: nothing is awaited while the state is in
 /// use, so a request is never interleaved with another.
-fn handle(node: &mut NodeState, request: Request) {
-    // The caller may have disconnected meanwhile. The request still took
-    // effect; it just was never acknowledged, which is allowed.
-    let delivered = match request {
-        Request::Client { command, reply } => reply.send(node.execute(command)).is_ok(),
-        Request::SetRing { push, reply } => reply.send(node.set_ring(push)).is_ok(),
-        Request::Info { reply } => reply.send(node.snapshot()).is_ok(),
-    };
-    if !delivered {
+fn handle(node: &mut State, request: Request) {
+    match request {
+        Request::Client { command, reply } => {
+            // `None`: parked, answered when the freeze ends.
+            if let Some((reply, frame)) = node.execute(command, reply) {
+                deliver(reply, frame);
+            }
+        }
+        Request::SetRing { push, reply } => {
+            let (frame, released) = node.set_ring(push);
+            // Parked callers first: they can retry at once (section 4).
+            for (parked, refusal) in released {
+                deliver(parked, refusal);
+            }
+            deliver(reply, frame);
+        }
+        Request::Prepare { push, reply } => deliver(reply, node.prepare(push)),
+        Request::Info { reply } => {
+            if reply.send(node.snapshot()).is_err() {
+                debug!("caller gone before its reply was sent");
+            }
+        }
+    }
+}
+
+/// Send a reply. The caller may have disconnected meanwhile: the request
+/// still took effect (or, if parked or refused, none); it just was never
+/// acknowledged, which is allowed.
+fn deliver(reply: oneshot::Sender<Frame>, frame: Frame) {
+    if reply.send(frame).is_err() {
         debug!("caller gone before its reply was sent");
     }
 }
@@ -86,6 +116,14 @@ pub async fn call(node: &NodeHandle, command: Command) -> Option<Frame> {
 pub async fn set_ring(node: &NodeHandle, push: RingPush) -> Option<Frame> {
     let (reply, answer) = oneshot::channel();
     node.send(Request::SetRing { push, reply }).await.ok()?;
+    answer.await.ok()
+}
+
+/// Send `MRC.PREPARE` to the node and wait for the reply. `None` means the
+/// actor is gone, as for [`call`].
+pub async fn prepare(node: &NodeHandle, push: RingPush) -> Option<Frame> {
+    let (reply, answer) = oneshot::channel();
+    node.send(Request::Prepare { push, reply }).await.ok()?;
     answer.await.ok()
 }
 

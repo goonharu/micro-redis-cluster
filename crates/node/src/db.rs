@@ -54,6 +54,11 @@ impl Db {
         self.data.len()
     }
 
+    /// Every key the node holds, in no particular order.
+    pub fn keys(&self) -> impl Iterator<Item = &Bytes> {
+        self.data.keys()
+    }
+
     fn get(&self, key: &Bytes) -> Frame {
         match self.data.get(key) {
             Some(Value::String(value)) => Frame::Bulk(value.clone()),
