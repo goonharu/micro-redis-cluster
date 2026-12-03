@@ -21,9 +21,9 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D7  | Testing strategy                                       | 2 Static cluster| ✅     | M1        |
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ✅     | M3        |
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ✅     | M3        |
-| D10 | Migration strategy                                     | 3 The heart     | ✅     | M3        |
-| D11 | Router retry + catch-up rules                          | 3 The heart     | ✅     | M3        |
-| D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | ✅     | M3        |
+| D10 | Migration strategy                                     | 3 The heart     | 🔁     | M3        |
+| D11 | Router retry + catch-up rules                          | 3 The heart     | 🔁     | M3        |
+| D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | 🔁     | M3        |
 | D13 | Experiments + benchmark tooling                        | 4 Proof         | ⚪     | M5        |
 
 Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
@@ -44,7 +44,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q2: ✅ resolved 2026-12-02: https://github.com/cs-muic/goms-2026-t1-tools, cloned at `../goms-2026-t1-tools` (READ-ONLY).
 - Q3: Demo-day helper?
 - Q4 (✅ resolved by D12b) (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
-- Q5 (-> M2): Where does the written migration plan live? Proposal: docs/MIGRATION.md (builder writes it), README summarizes and links.
+- Q5: ✅ resolved: `docs/MIGRATION.md` (written by the builder in M2), summarized and linked from the README.
 - Q6: ✅ resolved by D5d (`run/<role>-<port>.pid`).
 - Q7 (✅ resolved by D11) (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
   can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
@@ -236,12 +236,12 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **Constraint from D4:** the ring is `{members, V}`, so there is no ring meaning "half-way through a move". All ranges that move in one membership change flip owner together, at one new epoch.
 - **D10a Strategy: A, freeze -> copy -> flip, built "B-ready".** Rejected for now: B (live copy, catch-up, brief freeze: kept as a possible later phase, added ONLY if the D13 latency experiment shows stalls that aren't brief; its final step is exactly A on a smaller set) and C (per-key moves with ASK redirects: per-key states on both nodes, ASK handling in routers, mid-key races; the most error-prone). Simplification we rely on: data never shrinks (no DEL), so a copy never has to delete anything at the target.
 - **The protocol for one change (old ring E -> new ring E+1), driven by the coordinator (states in D12):**
-  1. `PREPARE` (carries the new ring E+1) to every SOURCE (a node that owns, under E, keys it won't own under E+1). The source freezes exactly those keys (it computes them itself) and acks. From the ack on, every data command on a frozen key is PARKED (D10b), and the set of keys to export is fixed.
+  1. `PREPARE` (carries the new ring E+1) to every SOURCE (a node that owns, under E, keys it won't own under E+1). The source freezes and acks. From the ack on, every data command on a key with `owns(E,key) && !owns(E+1,key)` is PARKED (D10b), including keys created after the PREPARE (REVISED R1: the freeze is a per-command test on the key's position, not a list of existing keys). Only the export cursor walks a snapshot of the keys present at PREPARE; it is complete because no new key can appear in a frozen range.
   2. `EXPORT` from each source, in chunks: full current values of its frozen keys.
   3. `IMPORT` each chunk into the key's TARGET (its owner under E+1). Imported keys are stored without the ownership check, but the target keeps refusing them until step 4.
   4. `SETRING E+1` to every target; acked. Targets now serve the moved keys.
   5. Publish E+1: from now on `MRC.RING` answers E+1.
-  6. `SETRING E+1` to every source; acked. The source unfreezes, answers every parked request with `-MRCMOVED <E+1>`, and drops the moved keys (in chunks).
+  6. `SETRING E+1` to every source; acked. The source unfreezes, answers every parked request with `-MRCMOVED <E+1>`, drops the moved keys, and only THEN acks (REVISED R2: the drop is still done in short actor steps, but the step-6 ack waits until it is complete).
   7. `SETRING E+1` to every unaffected node; acked. The change is finished and `cluster-ctl` returns.
 - **Why no acknowledged write is lost (README argument):**
   - Never more than one active owner (D9 invariant): from step 1 to step 6 the source is frozen for moving keys, and a target doesn't own them until step 4. Between 1 and 4 nobody serves them; from 4 on, only the target does.
@@ -268,7 +268,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   | `-MRCMOVED <epoch>` (refused or parked) | No (D9c) | Yes, every command |
   | Connect failed | No, never sent (Q9) | Yes, every command |
   | Any failure from a node that is NOT a member of the latest ring | No (Q12) | Yes, every command |
-  | Connection broke after sending, to a node that is still a member | Unknown | Reads and SET: yes. Pushes: no (D11e) |
+  | Connection broke after sending, to a node that is still a member | Unknown | Reads only (GET, LRANGE, LLEN, EXISTS). SET and pushes: no (REVISED R5) |
   | Any other reply (including WRONGTYPE and other errors) | Yes | No: pass it to the client |
   A refusal is NEVER passed to the client (Q11).
 - **D11b Catch-up after a refusal:**
@@ -276,7 +276,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - Node's epoch EQUAL to or OLDER than the router's: the node hasn't caught up yet (rare; D10e's ordering prevents it in normal flows). Retry the same view after a backoff. Equal epoch and still refused means a bug: log it at error level, keep retrying within the budget.
   - On ANY connection failure: fetch the ring first, to learn whether the node is still a member (Q12), then apply D11a.
   - Backoff only when nothing changed: 5ms, doubling, capped at 100ms. When the epoch moved, retry at once.
-- **D11c Retry budget:** a total deadline of 20s per client command (time spent between attempts and in catch-up), then the G11 error. Always ends before mrc-check's 30s op timeout (S16), and a refused push can safely give up (nothing was applied). A PARKED request (D10b) is a single request still waiting, not a retry; it has no timeout (Q7). Rejected: retrying forever (a bug becomes an indeterminate timeout) and a fixed number of tries (a slow but healthy migration could run out).
+- **D11c Retry budget:** a total deadline of 20s per client command, measured from its FIRST refusal or failure (REVISED R7: not from when the command arrived, so a router pause doesn't eat the budget), then the G11 error. Always ends before mrc-check's 30s op timeout (S16), and a refused push can safely give up (nothing was applied). A PARKED request (D10b) is a single request still waiting, not a retry; it has no timeout (Q7). Rejected: retrying forever (a bug becomes an indeterminate timeout) and a fixed number of tries (a slow but healthy migration could run out).
 - **D11d EXISTS refused part-way:** redo the WHOLE EXISTS under the new view (read-only, so harmless). Rejected: re-asking only the refused groups (mixes answers from two views in one sum).
 - **D11e A push whose outcome is unknown:** do not retry; the client gets the G11 error. Never duplicates (S15). Under the failure model (nothing crashes, the network delivers) this case should not occur: the clean cases are covered by Q9 and Q12. Rejected: retrying anyway (risks the duplicate S15 fails on) and request IDs with node-side deduplication (heavy machinery for a case the failure model rules out).
 - **Builder notes:**
@@ -291,8 +291,9 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **D12b A second change while one runs is rejected at once** with `ERR change in progress: <op> <addr>`; cluster-ctl prints it and exits 1. Exit codes: 0 finished, 1 rejected or failed, 2 usage error. Rejected: queueing (more to manage and show, no checker benefit). Resolves Q4.
 - **D12c Blocking:** `MRC.ADDNODE <addr>` / `MRC.REMOVENODE <addr>` on the coordinator reply only when the change has finished (`+OK`) or was refused (an error). cluster-ctl has no timeout (mrc-check's `--ctl-timeout` is the outer bound). If cluster-ctl's connection drops, the coordinator still finishes the change. Rejected: start-then-poll.
 - **D12d Validating (nothing is touched yet; any failure = clear error, exit 1, no change):**
-  - add-node: a valid `host:port`, not already a member; the node answers PING and reports 0 keys (`MRC.INFO`), i.e. "running and empty" as the spec requires.
+  - add-node: a valid `host:port`, not already a member; the node answers PING and reports 0 keys (`MRC.INFO`), i.e. "running and empty" as the spec requires; AND (REVISED R4) the node's `MRC.INFO` shows epoch 0, or its ID equals the given address (re-adding a removed node).
   - remove-node: the node is a member and not the last one (its data would have nowhere to go); every member answers PING.
+  - Both (REVISED R9): every member's `MRC.INFO` reports the coordinator's current epoch E and its own address as its ID.
 - **D12e Once step 1 has run, the change is always FINISHED, never rolled back.** Every step is idempotent (PREPARE for the same epoch, EXPORT, IMPORT overwrites, SETRING with a newer epoch), so a failed step is retried with backoff (e.g. 50ms doubling to 1s) until it succeeds, logging a warning and showing the stuck step in `status`. Rejected: abort and roll back (a second, riskier protocol). README sentence: "Before step 1 a change can be refused; after step 1 it can only be finished."
 - **D12f Progress in `status`** (fills D6c's placeholder): operation and node, current phase, sources and targets, keys copied / keys frozen, elapsed time; e.g. `add-node 127.0.0.1:7101 · Copying · 37/41 keys · 0.12s`. `--json` carries the same fields. Also show the last change's result (finished / refused + reason).
 - **D12g Empty ring:** unchanged from G14: the coordinator refuses to start without a `--node`, and D12d refuses to remove the last node, so the ring is never empty.
@@ -300,6 +301,19 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - The coordinator talks to nodes through the D1.1 client; one connection per node per change is enough (requests within a change are sequential per node).
   - The removed node gets its step-6 `SETRING E+1` (it is a source) and is then forgotten; mrc-check's `--stop-node` stops it afterwards.
   - Tests: every phase transition; a second change rejected while one runs; each validation failure leaves the ring and every node untouched; a step that fails transiently (proxy hold) is retried and the change completes; cluster-ctl disconnecting mid-change does not stop it.
+
+## Round 3 revisions (decided 2026-12-03, from the builder's M2 review of D8-D12)
+The builder's M2 review found holes in the architect chat's D8-D12. Ruled by Goon; the affected lines above are marked REVISED.
+- **R1 (H1, critical) Freeze by position, not by key list.** A key is frozen on the source iff `owns(E,key) && !owns(E+1,key)`, tested on every data command, so a key CREATED after PREPARE in a moving range is parked, not applied. Only the export cursor works over a snapshot (complete, because no new key can appear in a frozen range). The old wording ("the set of keys is fixed") would have applied such a write on the source and never exported it: a lost write.
+- **R2 (H2, critical) Drop before acking step 6.** The source drops moved keys in short actor steps, and acks step 6 only when the drop is complete. Otherwise a leftover drop could delete a key that the NEXT change moved back and imported. Rejected: an IMPORT cancelling a pending drop; refusing PREPARE/IMPORT while a drop is pending.
+- **R3 (H3, critical) Epoch guard on IMPORT and PREPARE; no timeouts on migration calls.** A node accepts `IMPORT e` and `PREPARE e` only while its own epoch is below `e`; otherwise it replies with an error and changes nothing. The coordinator's migration calls have no timeouts (like routers, Q7) and are retried only after a connection error. Otherwise an abandoned IMPORT arriving after the flip would overwrite newer client writes, and a late PREPARE would leave a stuck freeze marker.
+- **R4 (H4) add-node identity check (lenient).** Validation also requires the node's `MRC.INFO` to show epoch 0, or an ID equal to the given address (allows re-adding a removed node by hand). Otherwise e.g. `add-node localhost:7001` for member `127.0.0.1:7001` passes validation, and step 4's SETRING is refused forever. Plus (H4 Q2): an error REPLY (not a connection error) during steps 1-7 is logged at error level and shown in status as `stuck: <reason>`; the step is still retried, never rolled back (D12e).
+- **R5 (H5) Unknown outcome: retry reads only.** A request whose outcome is unknown is never retried, except GET, LRANGE, LLEN and EXISTS. SET joins the pushes. A delayed duplicate SET can be applied after a later SET and overwrite it, which mrc-check reports as a lost write.
+- **R6 (H6) Check order on a node, per data command:** 1) if any key isn't owned under the node's current ring, refuse the whole command `-MRCMOVED <epoch>`; 2) else if any key is frozen, park the whole command; 3) else apply.
+- **R7 (H7) The D11c budget starts at the first refusal or failure,** not when the command arrived (a SIGSTOP pause counts on tokio's monotonic clock).
+- **R8 (H8) Single-flight needs a minimum epoch.** A request refused with `MRCMOVED N` that joins a fetch returning an epoch below N fetches again (still single-flight).
+- **R9 (added by the architect chat) Validation checks epochs and IDs.** Before step 1, every member must report the coordinator's current epoch E and its own address as its ID, which catches e.g. a node restarted by hand (back at epoch 0, empty).
+- **Assumptions recorded:** Q12's "a failure from a non-member is a safe retry" relies on ONE request per connection (a stopped node closes with FIN; a reply already sent still reaches a paused router). Pipelining to nodes would break it. EXPORT/IMPORT chunks are limited by bytes as well as by key count, so a chunk never exceeds the RESP size limits (wire details in the M3 plan).
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
