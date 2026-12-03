@@ -146,6 +146,9 @@ impl Coordinator {
         ClusterStatus {
             epoch: self.ring.epoch(),
             nodes: join_all(nodes).await,
+            // No change can run yet: the runner arrives in M3 step 18.
+            change: None,
+            last: None,
         }
     }
 }
