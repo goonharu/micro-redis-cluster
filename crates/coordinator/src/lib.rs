@@ -4,3 +4,4 @@
 mod link;
 pub mod server;
 pub mod startup;
+pub mod validate;
