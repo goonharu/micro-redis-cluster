@@ -56,6 +56,9 @@ impl Cluster {
         let info = RingInfo::new(1, VNODES, members).unwrap();
         let ring = info.ring();
         let coordinator = start_coordinator(info).await;
+        // Published only once every node has the first ring (D8); routers
+        // would wait for it too, but a cluster may have none.
+        fetch_ring(&coordinator.to_string(), LIMIT).await.unwrap();
         let mut started_routers = Vec::new();
         for _ in 0..routers {
             started_routers.push(start_router(coordinator).await);
@@ -98,7 +101,8 @@ async fn listen() -> (TcpListener, SocketAddr) {
     (listener, addr)
 }
 
-async fn start_node() -> Node {
+/// Start a fresh, empty node behind its proxy, in no ring: one to add.
+pub async fn start_node() -> Node {
     let (listener, addr) = listen().await;
     let proxy = Proxy::start(addr).await;
     let id = proxy.addr().to_string();

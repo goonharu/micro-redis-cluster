@@ -202,3 +202,20 @@ async fn a_cut_drops_a_held_reply() {
     let _ = b.write_all(b"more").await;
     assert_eq!(within(b.read(&mut [0; 16])).await.unwrap(), 0);
 }
+
+#[tokio::test]
+async fn hold_no_more_lets_new_traffic_pass_and_keeps_what_is_held() {
+    let (proxy, server) = setup().await;
+    proxy.hold_command(Requests, "mrc.ring");
+    let (mut a1, mut b1) = connect(&proxy, &server).await;
+    a1.write_all(RING.as_bytes()).await.unwrap();
+    proxy.wait_held(Requests).await;
+    proxy.hold_no_more(Requests);
+    // A new connection with the same first command passes now.
+    let (mut a2, mut b2) = connect(&proxy, &server).await;
+    a2.write_all(RING.as_bytes()).await.unwrap();
+    expect(&mut b2, RING).await;
+    assert_nothing_arrived(&b1);
+    proxy.release(Requests);
+    expect(&mut b1, RING).await;
+}

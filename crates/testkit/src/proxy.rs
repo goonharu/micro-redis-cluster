@@ -113,6 +113,16 @@ impl Proxy {
         self.cuts.send_modify(|cuts| *cuts += 1);
     }
 
+    /// Hold nothing more from now on, but keep holding what is held until
+    /// `release(direction)`: so a caller's retry passes while its first copy
+    /// waits (M3-G12).
+    pub fn hold_no_more(&self, direction: Direction) {
+        self.gate(direction).0.send_modify(|state| {
+            state.mode = Mode::Pass;
+            state.commands.clear();
+        });
+    }
+
     /// Let everything held go on, and hold nothing more.
     pub fn release(&self, direction: Direction) {
         self.gate(direction).release();

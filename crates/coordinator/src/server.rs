@@ -1,6 +1,6 @@
 //! The coordinator's server: the shared accept loop (M1 G5) over the ring
 //! description, which is published only once every node has installed it
-//! (D8).
+//! (D8), and the membership changes that move it on (D12).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -15,11 +15,12 @@ use mrc_common::ring::NodeId;
 use mrc_common::ring_info::RingInfo;
 pub use mrc_common::server::ServerConfig;
 use mrc_common::session::{Internal, Role};
-use mrc_common::status::{ClusterStatus, NodeStatus};
+use mrc_common::status::{ClusterStatus, NodeStatus, Op};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
+use crate::change::Changes;
 use crate::startup::{StartupError, push_first_ring};
 
 /// How long a node may take to report its key count (D6c).
@@ -34,9 +35,10 @@ pub const NOT_READY: &str =
 #[derive(Debug)]
 struct Coordinator {
     addr: String,
-    ring: RingInfo,
-    /// Set once every node has installed `ring` (D8): from then on it is
-    /// published.
+    /// The published ring and the changes to it.
+    changes: Arc<Changes>,
+    /// Set once every node has installed the first ring (D8): from then on it
+    /// is published.
     ready: AtomicBool,
 }
 
@@ -55,9 +57,10 @@ pub async fn run(
         members = ?ring.members(),
         "pushing the first ring to every node"
     );
+    let first = ring.clone();
     let coordinator = Arc::new(Coordinator {
         addr: addr.to_owned(),
-        ring,
+        changes: Arc::new(Changes::new(ring)),
         ready: AtomicBool::new(false),
     });
     let serving = {
@@ -69,11 +72,11 @@ pub async fn run(
     tokio::pin!(serving);
     tokio::select! {
         () = &mut serving => return Ok(()),
-        pushed = push_first_ring(&coordinator.ring) => pushed?,
+        pushed = push_first_ring(&first) => pushed?,
     }
     coordinator.ready.store(true, Ordering::Release);
     info!(
-        epoch = coordinator.ring.epoch(),
+        epoch = first.epoch(),
         "ring published: every node has installed it"
     );
     serving.await;
@@ -96,21 +99,25 @@ impl Coordinator {
                 addr: &self.addr,
                 id: None,
                 epoch: if self.is_ready() {
-                    self.ring.epoch()
+                    self.changes.ring().epoch()
                 } else {
                     0
                 },
                 keys: None,
             }
             .to_frame(),
-            Request::Internal(Internal::Ring | Internal::Status) if !self.is_ready() => {
-                Frame::Error(NOT_READY.into())
-            }
-            Request::Internal(Internal::Ring) => self.ring.to_frame(),
+            Request::Internal(
+                Internal::Ring | Internal::Status | Internal::AddNode(_) | Internal::RemoveNode(_),
+            ) if !self.is_ready() => Frame::Error(NOT_READY.into()),
+            Request::Internal(Internal::Ring) => self.changes.ring().to_frame(),
             Request::Internal(Internal::Status) => self.status().await.to_frame(),
+            Request::Internal(Internal::AddNode(addr)) => {
+                self.changes.request(Op::AddNode, &addr).await
+            }
+            Request::Internal(Internal::RemoveNode(addr)) => {
+                self.changes.request(Op::RemoveNode, &addr).await
+            }
             // Node commands: the session rules never let them through here.
-            // ADDNODE and REMOVENODE land here only until the coordinator runs
-            // changes (M3 step 18).
             Request::Internal(other) => {
                 let command = other.name();
                 error!(
@@ -134,21 +141,29 @@ impl Coordinator {
         self.ready.load(Ordering::Acquire)
     }
 
-    /// The cluster's state (M1 G12), with every node's key count fetched now,
-    /// all at once.
+    /// The cluster's state (M1 G12, D12f), with every node's key count
+    /// fetched now, all at once: the published ring's members, plus the node
+    /// being added or removed during a change (M3-G10).
     async fn status(&self) -> ClusterStatus {
-        let nodes = self.ring.members().iter().map(|addr| async {
+        let (ring, change, last, changing) = self.changes.snapshot();
+        let mut members: Vec<NodeId> = ring.members().to_vec();
+        if let Some(node) = changing
+            && !members.contains(&node)
+        {
+            members.push(node);
+            members.sort();
+        }
+        let nodes = members.iter().map(|addr| async {
             NodeStatus {
                 addr: addr.clone(),
                 keys: node_keys(addr).await,
             }
         });
         ClusterStatus {
-            epoch: self.ring.epoch(),
+            epoch: ring.epoch(),
             nodes: join_all(nodes).await,
-            // No change can run yet: the runner arrives in M3 step 18.
-            change: None,
-            last: None,
+            change,
+            last,
         }
     }
 }
