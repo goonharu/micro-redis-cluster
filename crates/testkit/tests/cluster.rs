@@ -116,6 +116,38 @@ async fn a_stuck_node_does_not_block_keys_on_other_nodes() {
     assert_eq!(ask(&mut two, &["LLEN", &stuck]).await, Frame::Integer(1));
 }
 
+#[tokio::test]
+async fn a_held_router_stalls_only_its_own_clients_m4_g3() {
+    // Holding a router's client side models a paused router (M4-G3): its
+    // client waits, the other router keeps serving, and the held push is
+    // applied once on release.
+    let cluster = Cluster::start(3, 2).await;
+    let proxy = &cluster.router_proxies[1];
+    let mut paused = cluster.client(1).await;
+    let mut live = cluster.client(0).await;
+
+    proxy.hold(Requests);
+    let stalled = async { ask(&mut paused, &["RPUSH", "held", "a"]).await };
+    let other = async {
+        proxy.wait_held(Requests).await;
+        assert_eq!(
+            ask(&mut live, &["RPUSH", "held", "b"]).await,
+            Frame::Integer(1)
+        );
+        // The held push has not reached its router.
+        let only_b = Frame::Array(vec![bulk("b")]);
+        assert_eq!(ask(&mut live, &["LRANGE", "held", "0", "-1"]).await, only_b);
+        proxy.release(Requests);
+    };
+    let (reply, ()) = within(async { tokio::join!(stalled, other) }).await;
+    assert_eq!(reply, Frame::Integer(2));
+    let both = Frame::Array(vec![bulk("b"), bulk("a")]);
+    for router in 0..2 {
+        let mut c = cluster.client(router).await;
+        assert_eq!(ask(&mut c, &["LRANGE", "held", "0", "-1"]).await, both);
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_acknowledged_push_is_there_exactly_once() {
     const CLIENTS: usize = 16;

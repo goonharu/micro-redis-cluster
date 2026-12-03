@@ -1,5 +1,6 @@
 //! A whole cluster in the test's own process (D7b): a coordinator, nodes and
-//! routers as tasks on OS-picked ports.
+//! routers as tasks on OS-picked ports. Every node and every router sits
+//! behind its own proxy (D7c, M4-G3).
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -46,7 +47,11 @@ impl Node {
 pub struct Cluster {
     pub coordinator: SocketAddr,
     pub nodes: Vec<Node>,
+    /// Where clients connect: the proxy in front of each router.
     pub routers: Vec<SocketAddr>,
+    /// The proxy in front of each router, in the same order. Holding its
+    /// requests models a paused router: its clients wait, unread (M4-G3).
+    pub router_proxies: Vec<Proxy>,
     ring: Ring,
 }
 
@@ -65,14 +70,16 @@ impl Cluster {
         // Published only once every node has the first ring (D8); routers
         // would wait for it too, but a cluster may have none.
         fetch_ring(&coordinator.to_string(), LIMIT).await.unwrap();
-        let mut started_routers = Vec::new();
+        let mut router_proxies = Vec::new();
         for _ in 0..routers {
-            started_routers.push(start_router(coordinator).await);
+            let router = start_router(coordinator).await;
+            router_proxies.push(Proxy::start(router).await);
         }
         Self {
             coordinator,
             nodes: started,
-            routers: started_routers,
+            routers: router_proxies.iter().map(Proxy::addr).collect(),
+            router_proxies,
             ring,
         }
     }
