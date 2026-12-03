@@ -109,10 +109,105 @@ was applied (D9c), and it is never passed to a client.
 | `MRC.STATUS` | Epoch, members and key counts, progress of any change |
 
 ## 4. What a node does with a data command
-_TODO_
+Each node has one actor task that owns all of its data and handles one message
+at a time (D1). Every data command, from a router or from anyone else, goes
+through this decision inside the actor, **in the same synchronous step as
+applying it** (D9a, R6):
+
+1. If any key of the command is not owned by this node under its **current**
+   ring: refuse the whole command with `-MRCMOVED <current epoch>`. A node with
+   no ring yet (epoch 0) owns nothing, so it refuses everything with
+   `-MRCMOVED 0`.
+2. Otherwise, if the node is frozen and any key is frozen
+   (`owns(E,key) && !owns(E+1,key)`): **park** the whole command. It is not
+   applied; it waits in the actor's state.
+3. Otherwise: apply it and reply.
+
+PING, SELECT and `MRC.*` commands are never checked. The router's epoch is not
+sent and not checked: what matters is who owns the key right now, not what the
+router believes.
+
+Because the check and the apply are one actor step, nothing can happen between
+them: a command is either refused or parked (and then nothing was applied), or
+applied against the ring that allowed it. This is what makes a refused push safe
+to retry (D9c).
+
+A multi-key command (EXISTS) is never half-handled: it is refused as a whole,
+parked as a whole, or applied as a whole (D9d, R6). The frozen test is
+per key position, so a key that doesn't exist yet is frozen too if its position
+is in a moving range (R1).
+
+### The states of a node during one change
+```
+            source:  PREPARE E+1          SETRING E+1            drop done
+  Serving(E) ──────────────────▶ Frozen ─────────────────▶ Dropping ─────────▶ Serving(E+1)
+      │
+      │     target / unaffected: SETRING E+1
+      └──────────────────────────────────────────────────────────────────────▶ Serving(E+1)
+```
+
+| State | Keys moving away | Other keys | Coordinator messages |
+|---|---|---|---|
+| Serving(E) | (none yet) | Check, then apply | PREPARE E+1 freezes (sources). IMPORT E+1 stores (targets, also at epoch 0). SETRING E+1 installs |
+| Frozen (source, steps 1-6) | **Parked** | Applied as usual | EXPORT answers chunks; PREPARE E+1 again: no change; SETRING E+1 installs and moves to Dropping |
+| Dropping (source, inside step 6) | Refused `MRCMOVED E+1` (not owned under E+1) | Applied as usual | SETRING E+1 again is **parked** until the drop finishes (R10) |
+| Serving(E+1) | Refused (not owned) | Check, then apply | Late PREPARE E+1 or IMPORT E+1: error, no change (R3) |
+
+When SETRING E+1 reaches a frozen source, in one actor step it installs E+1,
+leaves the frozen state, and answers every parked request `-MRCMOVED <E+1>`.
+Then it drops the moved keys in short steps (other commands run in between) and
+replies to the coordinator only when the last one is gone (R2), together with
+any repeated SETRING E+1 that was parked meanwhile (R10). The parked clients are
+released before the drop, so the drop adds nothing to their stall.
+
+Steps are short: EXPORT, IMPORT and the drop each work on one chunk (about 256
+keys) per actor step, so a node keeps serving its keys that aren't moving
+throughout a change.
 
 ## 5. One membership change, step by step
-_TODO_
+The coordinator runs the change as one task, step after step, and moves to the
+next step only after **every** node involved in the current one has acknowledged
+it. `MRC.RING`, `MRC.STATUS` and `MRC.INFO` keep being answered throughout.
+
+| Step | Coordinator state (D12a) | Messages | Afterwards |
+|---|---|---|---|
+| 0 | Validating | `PING`, `MRC.INFO` to the new node (add) and to every member | Nothing touched. Any definite problem: refused (section 10) |
+| 1 | Preparing | `MRC.PREPARE E+1` to every source | Moving keys are frozen: nobody applies them |
+| 2-3 | Copying | `MRC.EXPORT` from each source, `MRC.IMPORT` of each chunk into each key's target (its owner under E+1) | Every target holds a copy of its incoming keys, and still refuses them |
+| 4 | InstallingTargets | `MRC.SETRING E+1` to every target | Targets own and **serve** the moved keys |
+| 5 | Publishing | (none: the coordinator's own state) | `MRC.RING` answers E+1 |
+| 6 | ReleasingSources | `MRC.SETRING E+1` to every source | Parked requests answered `MRCMOVED E+1`; moved keys dropped; then acked |
+| 7 | InstallingOthers | `MRC.SETRING E+1` to every unaffected node | Every member is at E+1. `+OK` to cluster-ctl, back to Idle |
+
+In remove-node, the removed node is the only source: it gets step 6 like any
+source, then it is forgotten, and it can be stopped safely.
+
+### The two ordering rules
+- **Copy before flip.** Targets install E+1 (step 4) only after every key they
+  will own has been imported (step 3), and sources are frozen from step 1, so the
+  imported values are final.
+- **Publish between targets and sources (D10e).** E+1 is published (step 5) only
+  after every target has installed it, and before any source is released. So a
+  router that is refused by a source at step 6 always finds E+1 at the
+  coordinator, and a router at E+1 is never refused by a target that hasn't
+  installed it yet.
+
+Unaffected nodes can install E+1 last (step 7), or not at all for a while: they
+own the same keys under both rings, so whether they are at E or E+1 changes
+nothing they apply (only the epoch number in a refusal, which a router only gets
+if its view is older than E, and then the coordinator has something newer).
+
+### Retries and stuck steps (D12e, R3, R4, R12)
+Before step 1 a change can be refused; after step 1 it can only be finished.
+
+- No message to a node has a timeout. A slow node is waited for.
+- After a **connection error**, the message is sent again on a new connection,
+  with backoff (50ms doubling to 1s). Every message is idempotent before its
+  epoch is installed, and the epoch guards (R3) make a late copy of an old message
+  harmless after it.
+- After an **error reply**, the step is also retried, never rolled back, but
+  logged at error level and shown in `status` as `stuck: <reason>` (R4). An error
+  reply means a bug, so it should never happen.
 
 ## 6. The router: retry and catch-up
 _TODO_
