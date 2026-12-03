@@ -2,11 +2,14 @@
 //! about the ring (D8). Synchronous, with no sockets or tasks, so every rule
 //! is unit-testable; the actor in `actor.rs` is a thin shell around it.
 
+use bytes::Bytes;
 use mrc_common::command::Command;
+use mrc_common::migration;
+use mrc_common::refusal;
 use mrc_common::resp::Frame;
-use mrc_common::ring::{NodeId, Ring};
+use mrc_common::ring::{NodeId, Ring, key_position};
 use mrc_common::ring_push::RingPush;
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 
 use crate::db::Db;
 
@@ -46,9 +49,32 @@ impl NodeState {
         }
     }
 
-    /// Run a client's data command and return its reply.
+    /// Run a data command, from a router or anyone else, and return its
+    /// reply (D9a, R6). In one synchronous step: if the node does not own
+    /// every key of the command under its current ring, it refuses the whole
+    /// command with `-MRCMOVED <epoch>` and applies nothing (D9c, D9d);
+    /// otherwise it applies it. A node with no ring owns nothing.
     pub fn execute(&mut self, command: Command) -> Frame {
+        if let Some(key) = self.first_not_owned(&command) {
+            debug!(
+                epoch = self.epoch,
+                position = key_position(key),
+                "refused: key not owned"
+            );
+            return refusal::moved(self.epoch);
+        }
         self.db.execute(command)
+    }
+
+    /// The first key of `command` this node does not own, if any.
+    fn first_not_owned<'c>(&self, command: &'c Command) -> Option<&'c Bytes> {
+        let Some(id) = &self.id else {
+            return command.keys().first();
+        };
+        command
+            .keys()
+            .iter()
+            .find(|key| !migration::owns(&self.ring, id, key))
     }
 
     /// `MRC.SETRING` (D8): install the ring if its epoch is newer than the
@@ -108,7 +134,7 @@ impl NodeState {
 
 #[cfg(test)]
 mod tests {
-    use bytes::Bytes;
+    use mrc_common::command::Side;
     use mrc_common::ring_info::RingInfo;
 
     use super::*;
@@ -187,16 +213,103 @@ mod tests {
         assert!(matches!(node.set_ring(push(A, 2, &[A])), Frame::Error(_)));
     }
 
+    fn b(text: &str) -> Bytes {
+        Bytes::copy_from_slice(text.as_bytes())
+    }
+
+    fn set(key: &str) -> Command {
+        Command::Set {
+            key: b(key),
+            value: b("v"),
+        }
+    }
+
+    fn rpush(key: &str, value: &str) -> Command {
+        Command::Push {
+            key: b(key),
+            side: Side::Right,
+            values: vec![b(value)],
+        }
+    }
+
+    fn exists(keys: &[&str]) -> Command {
+        Command::Exists {
+            keys: keys.iter().map(|key| b(key)).collect(),
+        }
+    }
+
+    fn llen(key: &str) -> Command {
+        Command::Llen { key: b(key) }
+    }
+
+    /// The first key `id` owns in the ring of `members`.
+    fn key_of(id: &str, members: &[&str]) -> String {
+        let ring = Ring::new(members.iter().copied(), 100);
+        (0..)
+            .map(|i| format!("k{i}"))
+            .find(|key| migration::owns(&ring, id, key.as_bytes()))
+            .unwrap()
+    }
+
+    fn moved(epoch: i64) -> Frame {
+        Frame::Error(format!("MRCMOVED {epoch}").into())
+    }
+
     #[test]
-    fn data_commands_are_not_checked_yet() {
-        // The ownership check arrives in M3 step 8; until then a node with no
-        // ring still serves everything, as in M1.
+    fn a_node_without_a_ring_refuses_everything_d9() {
         let mut node = state();
-        let set = Command::Set {
-            key: Bytes::from_static(b"k"),
-            value: Bytes::from_static(b"v"),
-        };
-        assert_eq!(node.execute(set), Frame::Simple("OK".into()));
+        for command in [set("k"), rpush("l", "x"), llen("l"), exists(&["k", "l"])] {
+            assert_eq!(node.execute(command), moved(0));
+        }
+        assert_eq!(node.snapshot().keys, 0);
+    }
+
+    #[test]
+    fn a_node_serves_the_keys_it_owns_and_refuses_the_others_d9a() {
+        let mut node = state();
+        node.set_ring(push(A, 3, &[A, B]));
+        let (mine, theirs) = (key_of(A, &[A, B]), key_of(B, &[A, B]));
+        assert_eq!(node.execute(set(&mine)), Frame::Simple("OK".into()));
+        assert_eq!(node.execute(set(&theirs)), moved(3));
         assert_eq!(node.snapshot().keys, 1);
+    }
+
+    #[test]
+    fn a_refused_push_changes_nothing_d9c() {
+        let mut node = state();
+        node.set_ring(push(A, 1, &[A, B]));
+        let theirs = key_of(B, &[A, B]);
+        assert_eq!(node.execute(rpush(&theirs, "x")), moved(1));
+        assert_eq!(node.snapshot().keys, 0);
+        // Even once the key is ours, nothing of the refused push is there.
+        node.set_ring(push(A, 2, &[A]));
+        assert_eq!(node.execute(llen(&theirs)), Frame::Integer(0));
+        assert_eq!(node.execute(rpush(&theirs, "y")), Frame::Integer(1));
+    }
+
+    #[test]
+    fn exists_is_refused_as_a_whole_if_any_key_is_not_owned_d9d() {
+        let mut node = state();
+        node.set_ring(push(A, 1, &[A, B]));
+        let (mine, theirs) = (key_of(A, &[A, B]), key_of(B, &[A, B]));
+        node.execute(set(&mine));
+        assert_eq!(node.execute(exists(&[&mine, &mine])), Frame::Integer(2));
+        for keys in [[&mine, &theirs], [&theirs, &mine]] {
+            assert_eq!(node.execute(exists(&[keys[0], keys[1]])), moved(1));
+        }
+    }
+
+    #[test]
+    fn the_check_uses_the_ring_installed_last_d8() {
+        let mut node = state();
+        let mine_now = key_of(A, &[A, B]);
+        node.set_ring(push(A, 1, &[A]));
+        let moving = key_of(B, &[A, B]);
+        assert_eq!(node.execute(set(&moving)), Frame::Simple("OK".into()));
+        // B joins: the key is B's now, by the node's own ring. (Moving its
+        // data is the migration's job, M3 steps 9-12.)
+        node.set_ring(push(A, 2, &[A, B]));
+        assert_eq!(node.execute(set(&moving)), moved(2));
+        assert_eq!(node.execute(set(&mine_now)), Frame::Simple("OK".into()));
     }
 }

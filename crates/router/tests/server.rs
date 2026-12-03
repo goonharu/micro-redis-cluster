@@ -32,10 +32,18 @@ async fn start_node() -> String {
     addr
 }
 
-/// Start a router over `nodes`, with ring epoch 5.
+/// Start a router over `nodes`, with ring epoch 5. Every reachable node gets
+/// that ring first, as the coordinator would give it (D8).
 async fn start_router(nodes: &[String]) -> SocketAddr {
-    let members = nodes.iter().map(|addr| addr.as_str().into()).collect();
-    let router = Router::new(&RingInfo::new(5, 100, members).unwrap());
+    let members: Vec<_> = nodes.iter().map(|addr| addr.as_str().into()).collect();
+    let info = RingInfo::new(5, 100, members).unwrap();
+    for node in nodes.iter().filter(|node| *node != REFUSING) {
+        let mut push = vec!["MRC.SETRING", node, "5", "100"];
+        push.extend(info.members().iter().map(|id| &**id));
+        let mut c = Client::connect(node.as_str()).await.unwrap();
+        assert_eq!(ask(&mut c, &push).await, Frame::Integer(5));
+    }
+    let router = Router::new(&info);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

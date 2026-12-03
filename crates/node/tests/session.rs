@@ -4,7 +4,9 @@
 
 mod common;
 
-use common::{Client, NOT_INT, OK, start};
+use mrc_common::ring::Ring;
+
+use common::{Client, NOT_INT, OK, start, start_bare};
 
 /// The SELECT errors, byte for byte as on the wire (S13).
 const SELECT_NOT_ZERO: &str = "-ERR SELECT is not allowed in cluster mode\r\n";
@@ -99,19 +101,23 @@ async fn blocking_pops_are_unknown_commands() {
 
 #[tokio::test]
 async fn mrc_info_describes_the_node_d6d() {
-    let addr = start().await;
+    let addr = start_bare().await;
+    let id = addr.to_string();
     let pid = std::process::id();
-    let info = |keys: usize| {
-        let text =
-            format!("role:node\r\naddr:{addr}\r\nid:\r\nepoch:0\r\npid:{pid}\r\nkeys:{keys}\r\n");
+    let info = |id: &str, epoch: i64, keys: usize| {
+        let text = format!(
+            "role:node\r\naddr:{addr}\r\nid:{id}\r\nepoch:{epoch}\r\npid:{pid}\r\nkeys:{keys}\r\n"
+        );
         format!("${}\r\n{text}\r\n", text.len())
     };
     let mut c = Client::connect(addr).await;
-    c.cmd(&["MRC.INFO"], &info(0)).await;
+    c.cmd(&["MRC.INFO"], &info("", 0, 0)).await;
+    c.cmd(&["MRC.SETRING", &id, "1", "100", &id], ":1\r\n")
+        .await;
     c.cmd(&["SET", "a", "1"], OK).await;
     c.cmd(&["SET", "a", "2"], OK).await;
     c.cmd(&["RPUSH", "l", "x", "y"], ":2\r\n").await;
-    c.cmd(&["mrc.info"], &info(2)).await;
+    c.cmd(&["mrc.info"], &info(&id, 1, 2)).await;
     c.cmd(
         &["MRC.INFO", "x"],
         "-ERR wrong number of arguments for 'mrc.info' command\r\n",
@@ -131,7 +137,7 @@ async fn other_internal_commands_are_unknown_to_a_node() {
 
 #[tokio::test]
 async fn setring_installs_a_ring_that_mrc_info_shows_d8() {
-    let addr = start().await;
+    let addr = start_bare().await;
     let id = addr.to_string();
     let other = "127.0.0.1:1";
     let pid = std::process::id();
@@ -163,4 +169,56 @@ async fn setring_installs_a_ring_that_mrc_info_shows_d8() {
     )
     .await;
     c.cmd(&["MRC.INFO"], &info(&id, 2)).await;
+}
+
+#[tokio::test]
+async fn a_node_without_a_ring_refuses_data_but_answers_the_rest_d9() {
+    let addr = start_bare().await;
+    let mut c = Client::connect(addr).await;
+    for parts in [
+        &["SET", "k", "v"][..],
+        &["GET", "k"],
+        &["RPUSH", "l", "x"],
+        &["LPUSH", "l", "x"],
+        &["LLEN", "l"],
+        &["LRANGE", "l", "0", "-1"],
+        &["EXISTS", "k", "l"],
+    ] {
+        c.cmd(parts, "-MRCMOVED 0\r\n").await;
+    }
+    // Never checked: PING, SELECT and MRC.* (D9 builder notes).
+    c.cmd(&["PING"], "+PONG\r\n").await;
+    c.cmd(&["SELECT", "0"], OK).await;
+    // (A connection of its own: `line` reads only the bulk's header.)
+    let mut info = Client::connect(addr).await;
+    assert!(info.line(&["MRC.INFO"]).await.starts_with('$'));
+    // Invalid commands are answered by the session rules, as before.
+    c.cmd(
+        &["GET"],
+        "-ERR wrong number of arguments for 'get' command\r\n",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_node_refuses_keys_it_does_not_own_d9a() {
+    let addr = start_bare().await;
+    let id = addr.to_string();
+    // A ring where this node owns only part of the keys.
+    let other = "127.0.0.1:1";
+    let ring = Ring::new([id.as_str(), other], 100);
+    let owner = |key: &str| ring.owner(key.as_bytes()).unwrap().to_string();
+    let keys: Vec<String> = (0..).map(|i| format!("k{i}")).take(50).collect();
+    let (mine, theirs): (Vec<_>, Vec<_>) = keys.iter().partition(|key| owner(key) == id);
+    assert!(!mine.is_empty() && !theirs.is_empty());
+
+    let mut c = Client::connect(addr).await;
+    c.cmd(&["MRC.SETRING", &id, "4", "100", other, &id], ":4\r\n")
+        .await;
+    c.cmd(&["SET", mine[0], "v"], OK).await;
+    c.cmd(&["SET", theirs[0], "v"], "-MRCMOVED 4\r\n").await;
+    c.cmd(&["RPUSH", theirs[0], "x"], "-MRCMOVED 4\r\n").await;
+    c.cmd(&["EXISTS", mine[0], mine[0]], ":2\r\n").await;
+    c.cmd(&["EXISTS", mine[0], theirs[0]], "-MRCMOVED 4\r\n")
+        .await;
 }

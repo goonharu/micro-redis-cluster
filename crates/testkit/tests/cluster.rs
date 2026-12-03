@@ -3,8 +3,6 @@
 // Allowed in test files only (Mini 2 D3h).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-use std::collections::HashSet;
-
 use mrc_common::info::NodeInfo;
 use mrc_common::resp::Frame;
 use mrc_testkit::cluster::Cluster;
@@ -47,21 +45,28 @@ async fn each_key_is_on_its_owner_only() {
     for node in 0..3 {
         nodes.push(cluster.node_client(node).await);
     }
-    let mut owners = HashSet::new();
+    let mut owned = [0; 3];
     for i in 0..100 {
         let key = format!("k{i}");
         assert_eq!(ask(&mut clients[i % 2], &["SET", &key, "v"]).await, ok());
-        owners.insert(cluster.owner(&key));
+        owned[cluster.owner(&key)] += 1;
+        // The owner has it; every other node refuses to say (D9).
         for (node, client) in nodes.iter_mut().enumerate() {
-            let expected = i64::from(node == cluster.owner(&key));
-            assert_eq!(
-                ask(client, &["EXISTS", &key]).await,
-                Frame::Integer(expected),
-                "{key} on node {node}"
-            );
+            let expected = if node == cluster.owner(&key) {
+                Frame::Integer(1)
+            } else {
+                Frame::Error("MRCMOVED 1".into())
+            };
+            let reply = ask(client, &["EXISTS", &key]).await;
+            assert_eq!(reply, expected, "{key} on node {node}");
         }
     }
-    assert_eq!(owners.len(), 3);
+    assert!(owned.iter().all(|count| *count > 0), "{owned:?}");
+    // And holds nothing else.
+    for (node, client) in nodes.iter_mut().enumerate() {
+        let info = NodeInfo::from_frame(&ask(client, &["MRC.INFO"]).await).unwrap();
+        assert_eq!(info.keys, owned[node], "node {node}");
+    }
 }
 
 #[tokio::test]

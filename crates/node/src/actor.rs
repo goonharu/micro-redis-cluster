@@ -123,9 +123,21 @@ mod tests {
         snapshot(node).await.map(|snapshot| snapshot.keys)
     }
 
+    /// A node whose ring has it as the only member: it owns every key.
+    async fn owning() -> NodeHandle {
+        use mrc_common::ring_info::RingInfo;
+
+        let id = "127.0.0.1:7001";
+        let node = spawn(id.into());
+        let ring = RingInfo::new(1, 100, vec![id.into()]).unwrap();
+        let push = RingPush::new(id.into(), ring).unwrap();
+        assert_eq!(set_ring(&node, push).await, Some(Frame::Integer(1)));
+        node
+    }
+
     #[tokio::test]
     async fn actor_executes_commands_in_order() {
-        let node = spawn("127.0.0.1:7001".into());
+        let node = owning().await;
         assert_eq!(
             call(&node, set("k", "v")).await,
             Some(Frame::Simple("OK".into()))
@@ -135,7 +147,7 @@ mod tests {
 
     #[tokio::test]
     async fn handles_to_the_same_actor_see_the_same_data() {
-        let node = spawn("127.0.0.1:7001".into());
+        let node = owning().await;
         let other = node.clone();
         call(&node, set("k", "v")).await;
         assert_eq!(call(&other, get("k")).await, Some(Frame::Bulk(b("v"))));
@@ -143,7 +155,7 @@ mod tests {
 
     #[tokio::test]
     async fn concurrent_callers_are_serialized() {
-        let node = spawn("127.0.0.1:7001".into());
+        let node = owning().await;
         let mut tasks = Vec::new();
         for i in 0..100 {
             let node = node.clone();
@@ -163,7 +175,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_departed_caller_does_not_stop_the_actor_and_its_write_still_applies() {
-        let node = spawn("127.0.0.1:7001".into());
+        let node = owning().await;
         let (reply, answer) = oneshot::channel();
         drop(answer); // the client left before the reply
         node.send(Request::Client {
@@ -185,7 +197,7 @@ mod tests {
 
     #[tokio::test]
     async fn key_count_counts_keys_not_writes_or_list_items() {
-        let node = spawn("127.0.0.1:7001".into());
+        let node = owning().await;
         assert_eq!(keys(&node).await, Some(0));
         call(&node, set("k", "v")).await;
         call(&node, set("k", "w")).await;
