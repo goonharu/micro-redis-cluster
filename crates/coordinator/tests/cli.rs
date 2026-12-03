@@ -2,7 +2,10 @@
 // Allowed in test files only (Mini 2 D3h).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
+use std::io::{Read, Write};
+use std::net::TcpListener;
 use std::process::{Command, Output};
+use std::thread;
 
 const NODE: &str = "127.0.0.1:7001";
 
@@ -56,4 +59,27 @@ fn a_port_in_use_gives_a_clear_message() {
         "{text}"
     );
     assert!(text.contains("coordinator{addr="), "{text}");
+}
+
+#[test]
+fn a_node_with_another_ring_makes_it_exit_1_m3_g2() {
+    // A node that answers the first ring with epoch 3, as one from another
+    // cluster would.
+    let node = TcpListener::bind("127.0.0.1:0").unwrap();
+    let id = node.local_addr().unwrap().to_string();
+    let request = format!(
+        "*5\r\n$11\r\nMRC.SETRING\r\n${len}\r\n{id}\r\n$1\r\n1\r\n$3\r\n100\r\n${len}\r\n{id}\r\n",
+        len = id.len()
+    );
+    let answering = thread::spawn(move || {
+        let (mut conn, _) = node.accept().unwrap();
+        let mut got = vec![0; request.len()];
+        conn.read_exact(&mut got).unwrap();
+        assert_eq!(String::from_utf8_lossy(&got), request);
+        conn.write_all(b":3\r\n").unwrap();
+    });
+    let text = refused(&["--port", "0", "--node", &id]);
+    answering.join().unwrap();
+    assert!(text.contains("cannot start"), "{text}");
+    assert!(text.contains("epoch 3, not 1"), "{text}");
 }

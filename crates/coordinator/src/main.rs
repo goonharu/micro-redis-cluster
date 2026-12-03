@@ -66,6 +66,11 @@ async fn serve(args: Args, addr: &str) -> ExitCode {
         }
     };
     log_listening(&listener);
-    server::run(listener, addr, ring, ServerConfig::default()).await;
-    ExitCode::SUCCESS
+    match server::run(listener, addr, ring, ServerConfig::default()).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            error!("cannot start: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }

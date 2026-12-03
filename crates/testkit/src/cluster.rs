@@ -116,7 +116,10 @@ async fn start_coordinator(ring: RingInfo) -> SocketAddr {
     let span = role_span(Role::Coordinator, &id);
     tokio::spawn(
         async move {
-            mrc_coordinator::server::run(listener, &id, ring, ServerConfig::default()).await;
+            let config = ServerConfig::default();
+            if let Err(err) = mrc_coordinator::server::run(listener, &id, ring, config).await {
+                panic!("the coordinator gave up: {err}");
+            }
         }
         .instrument(span),
     );

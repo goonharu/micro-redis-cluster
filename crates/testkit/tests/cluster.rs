@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 
+use mrc_common::info::NodeInfo;
 use mrc_common::resp::Frame;
 use mrc_testkit::cluster::Cluster;
 use mrc_testkit::proxy::Direction::{Replies, Requests};
@@ -147,5 +148,18 @@ async fn every_acknowledged_push_is_there_exactly_once() {
                 assert!(seen.contains(&value), "{value:?} is missing");
             }
         }
+    }
+}
+
+#[tokio::test]
+async fn every_node_has_the_first_ring_once_routers_serve_d8() {
+    // Cluster::start returns once its routers have fetched the ring, which
+    // the coordinator publishes only after every node installed it.
+    let cluster = Cluster::start(3, 1).await;
+    for (i, node) in cluster.nodes.iter().enumerate() {
+        let mut c = cluster.node_client(i).await;
+        let info = NodeInfo::from_frame(&ask(&mut c, &["MRC.INFO"]).await).unwrap();
+        assert_eq!(info.epoch, 1);
+        assert_eq!(info.id.as_deref(), Some(node.id().as_str()));
     }
 }

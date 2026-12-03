@@ -1,7 +1,9 @@
-//! The coordinator's server: the shared accept loop (M1 G5) over a fixed ring
-//! description.
+//! The coordinator's server: the shared accept loop (M1 G5) over the ring
+//! description, which is published only once every node has installed it
+//! (D8).
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -18,32 +20,64 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 use tracing::{error, info, warn};
 
+use crate::startup::{StartupError, push_first_ring};
+
 /// How long a node may take to report its key count (D6c).
 const NODE_LIMIT: Duration = Duration::from_secs(1);
+
+/// The reply to `MRC.RING` and `MRC.STATUS` before the first ring is
+/// published (D8). Routers retry it during their startup window (M1 Q1).
+pub const NOT_READY: &str =
+    "ERR not ready: the storage nodes have not all installed the first ring";
 
 /// What every connection answers from.
 #[derive(Debug)]
 struct Coordinator {
     addr: String,
     ring: RingInfo,
+    /// Set once every node has installed `ring` (D8): from then on it is
+    /// published.
+    ready: AtomicBool,
 }
 
-/// Serve `ring` on `listener`, as the coordinator at `addr`. Never returns.
-pub async fn run(listener: TcpListener, addr: &str, ring: RingInfo, config: ServerConfig) {
+/// Serve on `listener`, as the coordinator at `addr`, and push `ring` to
+/// every node; it is published once all have installed it. Returns only if a
+/// node answers the push with a definite problem (M3-G2).
+pub async fn run(
+    listener: TcpListener,
+    addr: &str,
+    ring: RingInfo,
+    config: ServerConfig,
+) -> Result<(), StartupError> {
     info!(
         epoch = ring.epoch(),
         vnodes = ring.vnodes(),
         members = ?ring.members(),
-        "ring installed"
+        "pushing the first ring to every node"
     );
     let coordinator = Arc::new(Coordinator {
         addr: addr.to_owned(),
         ring,
+        ready: AtomicBool::new(false),
     });
-    mrc_common::server::run(listener, config, |id, stream| {
-        handle(id, stream, Arc::clone(&coordinator))
-    })
-    .await;
+    let serving = {
+        let coordinator = Arc::clone(&coordinator);
+        mrc_common::server::run(listener, config, move |id, stream| {
+            handle(id, stream, Arc::clone(&coordinator))
+        })
+    };
+    tokio::pin!(serving);
+    tokio::select! {
+        () = &mut serving => return Ok(()),
+        pushed = push_first_ring(&coordinator.ring) => pushed?,
+    }
+    coordinator.ready.store(true, Ordering::Release);
+    info!(
+        epoch = coordinator.ring.epoch(),
+        "ring published: every node has installed it"
+    );
+    serving.await;
+    Ok(())
 }
 
 /// Serve one connection until it ends.
@@ -61,10 +95,17 @@ impl Coordinator {
                 role: Role::Coordinator,
                 addr: &self.addr,
                 id: None,
-                epoch: self.ring.epoch(),
+                epoch: if self.is_ready() {
+                    self.ring.epoch()
+                } else {
+                    0
+                },
                 keys: None,
             }
             .to_frame(),
+            Request::Internal(Internal::Ring | Internal::Status) if !self.is_ready() => {
+                Frame::Error(NOT_READY.into())
+            }
             Request::Internal(Internal::Ring) => self.ring.to_frame(),
             Request::Internal(Internal::Status) => self.status().await.to_frame(),
             // Node commands: the session rules never let them through here.
@@ -87,6 +128,10 @@ impl Coordinator {
                 Frame::Error("ERR internal error: the coordinator holds no data".into())
             }
         }
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ready.load(Ordering::Acquire)
     }
 
     /// The cluster's state (M1 G12), with every node's key count fetched now,
