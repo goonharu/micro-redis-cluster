@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 9 / 13 decided
+- Decisions: 10 / 13 decided
 - Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) next, blocks M2/M3
 - Last updated: 2026-12-03
 
@@ -21,7 +21,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D7  | Testing strategy                                       | 2 Static cluster| ✅     | M1        |
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ✅     | M3        |
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ✅     | M3        |
-| D10 | Migration strategy                                     | 3 The heart     | ⚪     | M3        |
+| D10 | Migration strategy                                     | 3 The heart     | ✅     | M3        |
 | D11 | Router retry + catch-up rules                          | 3 The heart     | ⚪     | M3        |
 | D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | ⚪     | M3        |
 | D13 | Experiments + benchmark tooling                        | 4 Proof         | ⚪     | M5        |
@@ -53,6 +53,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q9 (-> D11, from M1 step 15): if CONNECTING to a node fails, the command was certainly never sent, so retrying is safe even for pushes. Builder's option A chosen: decide the exact rule in D11; until then M1 behaves as G11 (error, no retry).
 - Q10 (✅ resolved by D8b) (-> D8/D11, from the M1 review): the router holds a fixed `Arc<Router>` {epoch, ring, pools}. In M3 the ring changes while requests are in flight: the router must swap {epoch, ring, pools} as ONE unit, let in-flight requests finish on the view they started with, and retire the pools of removed nodes.
 - Q11 (✅ format resolved by D9b; router handling -> D11) (from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
+- Q12 (-> D11, from D10): after `remove-node`, a router may still reach the removed node and get connection refused or a dropped connection. A node that is no longer a member of the latest ring cannot have applied anything (it refused or parked everything after its final install, and parked requests were answered before it was stopped), so any failure from a non-member is a SAFE retry.
 
 ## Spec facts (from SPEC.md, not up for decision)
 - S1: Only database 0. SELECT 0 succeeds; any other index is an error.
@@ -229,6 +230,34 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - A node with no ring yet (epoch 0) owns nothing and refuses every data command with `-MRCMOVED 0`.
   - Pure function in common, e.g. `owns(ring, self_id, key) -> bool`, unit-tested over the fixed key sets (D7a), plus actor-level tests that a refused push changes nothing.
   - Log each refusal at debug (D6b) with the key's position, never the value.
+
+## D10: Migration strategy
+- **Status:** decided (2026-12-03)
+- **Constraint from D4:** the ring is `{members, V}`, so there is no ring meaning "half-way through a move". All ranges that move in one membership change flip owner together, at one new epoch.
+- **D10a Strategy: A, freeze -> copy -> flip, built "B-ready".** Rejected for now: B (live copy, catch-up, brief freeze: kept as a possible later phase, added ONLY if the D13 latency experiment shows stalls that aren't brief; its final step is exactly A on a smaller set) and C (per-key moves with ASK redirects: per-key states on both nodes, ASK handling in routers, mid-key races; the most error-prone). Simplification we rely on: data never shrinks (no DEL), so a copy never has to delete anything at the target.
+- **The protocol for one change (old ring E -> new ring E+1), driven by the coordinator (states in D12):**
+  1. `PREPARE` (carries the new ring E+1) to every SOURCE (a node that owns, under E, keys it won't own under E+1). The source freezes exactly those keys (it computes them itself) and acks. From the ack on, every data command on a frozen key is PARKED (D10b), and the set of keys to export is fixed.
+  2. `EXPORT` from each source, in chunks: full current values of its frozen keys.
+  3. `IMPORT` each chunk into the key's TARGET (its owner under E+1). Imported keys are stored without the ownership check, but the target keeps refusing them until step 4.
+  4. `SETRING E+1` to every target; acked. Targets now serve the moved keys.
+  5. Publish E+1: from now on `MRC.RING` answers E+1.
+  6. `SETRING E+1` to every source; acked. The source unfreezes, answers every parked request with `-MRCMOVED <E+1>`, and drops the moved keys (in chunks).
+  7. `SETRING E+1` to every unaffected node; acked. The change is finished and `cluster-ctl` returns.
+- **Why no acknowledged write is lost (README argument):**
+  - Never more than one active owner (D9 invariant): from step 1 to step 6 the source is frozen for moving keys, and a target doesn't own them until step 4. Between 1 and 4 nobody serves them; from 4 on, only the target does.
+  - Every acknowledged write is copied: a write to a moving key was acknowledged before the freeze (so it is in the step-2 export) or it was never applied (parked).
+  - Parked requests are never applied: they are answered `MRCMOVED` at step 6, which per D9c means nothing was applied, so the router retries them at the target, safely even for pushes.
+- **D10b A request for a frozen key is PARKED on the source** and answered `-MRCMOVED <E+1>` at step 6, exactly when a retry can succeed. Rejected: an immediate try-again reply plus router backoff (guessing delays, busy-polling).
+- **D10c The coordinator carries the data** (EXPORT from the source, IMPORT into the target). Nodes stay passive, and all ordering lives in one place (D12). Rejected: node-to-node transfer.
+- **D10d One freeze and one flip per change** (forced by D4). Rejected: per-range flips (would need override tables on every node).
+- **D10e Ordering rule:** publish E+1 for routers (step 5) only AFTER every target has installed it (step 4), and BEFORE releasing any source (step 6). So a router refused at step 6 always finds E+1 at the coordinator, and is never refused on its way to the target.
+- **Builder notes:**
+  - New node commands (internal, coordinator-only callers): `MRC.PREPARE <ring E+1>` (same fields as `MRC.SETRING`), `MRC.EXPORT <epoch> <cursor> <count>` (chunk of `[key, type, value]` from the frozen set, plus the next cursor), `MRC.IMPORT <epoch> <key> <type> <value>...` (batched; overwrites whole values). Exact wire formats are proposed in the M3 plan and validated as strictly as `MRC.RING`.
+  - Chunks of ~256 keys (tunable), each handled in one short actor step, so the single actor never stalls for long (unaffected keys on the same node keep flowing).
+  - PREPARE is idempotent for the same E+1; a PREPARE for a different epoch while frozen is an error (one change at a time, S10).
+  - A frozen key's parked requests live in the actor's state (a queue per node is enough); they are never applied, only answered at step 6.
+  - Lists are copied as whole values (the full element list), strings as whole values.
+  - Each node is, in one change, either a source, a target, or unaffected, never both a source and a target (consistent hashing: add-node only moves keys TO the new node; remove-node only FROM the removed one).
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
