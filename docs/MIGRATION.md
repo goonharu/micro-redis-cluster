@@ -470,13 +470,143 @@ data that moves, not with the total data. Measuring it is experiment D13.
 - **Parked requests are always released** at step 6 of the same change.
 
 ## 9. Slowness, pauses and stuck steps
-_TODO_
+**No timeouts decide anything.** Routers (Q7), the coordinator's migration
+calls (R3) and its validation calls (R12) all wait for as long as it takes. The
+only timeout left is the ~1s per node when `status` collects key counts, which
+only shows `?`. Slowness can therefore make a change or a request take longer,
+but never take a different path.
+
+**A slow message can arrive late, even after a later message on another
+connection.** Every message is safe whenever it arrives:
+
+| Arrives late | What happens |
+|---|---|
+| `MRC.PREPARE E+1` at a node already at E+1 or later | Error, no change (R3): no freeze is left behind |
+| `MRC.IMPORT E+1` at a node already at E+1 or later | Error, no change (R3): it cannot overwrite newer writes |
+| `MRC.SETRING` for an older epoch | Ignored, answered with the current epoch |
+| `MRC.SETRING` for the current epoch, while a drop is pending | Parked until the drop has finished (R10) |
+| `MRC.EXPORT` after the source was released | Error; it is read-only anyway |
+| A data command | Checked against the node's ring when it **arrives**: applied, parked or refused. There is only ever one copy of a write in flight (I3) |
+| An old `MRC.RING` reply | Not newer than the view: ignored. After a failure, only a fetch started after it counts (R11) |
+
+**A paused router** (section 7a) wakes up with an old view and maybe requests
+in hand. Requests it had already sent were applied, parked or refused while it
+slept, and their replies are waiting in its sockets. Requests it hadn't sent are
+refused and retried. Its retry budget starts at the first refusal, so the pause
+doesn't eat it (R7).
+
+**cluster-ctl going away** (killed, or its connection dropped) does not stop a
+change: the coordinator finishes it, and `status` shows the result.
+
+**A stuck step** (an error reply from a node, which means a bug) is retried
+forever with backoff, logged at error level, and shown as `stuck: <reason>` in
+`status` (R4). The change is never rolled back. While it is stuck, moving keys
+stay parked, so a stuck change surfaces as client timeouts in mrc-check.
+
+**Outside the failure model.** If someone restarts a node by hand, it comes back
+empty at epoch 0 and refuses everything. Routers back off and, after 20s, give
+the G11 error, and the next change is refused at validation (R9). Its data is
+lost: there is no persistence or replication. A coordinator crash loses the
+change in progress (the coordinator is not fault-tolerant).
 
 ## 10. cluster-ctl
-_TODO_
+`cluster-ctl add-node <addr>` and `cluster-ctl remove-node <addr>` send
+`MRC.ADDNODE` / `MRC.REMOVENODE` to the coordinator and wait for the reply. The
+reply comes only when the change has **finished** (all keys are where they now
+belong, and every member is at E+1), or at once when it is refused. cluster-ctl
+has no timeout of its own; mrc-check's `--ctl-timeout` is the outer bound (D12c).
+
+### Validation (step 0, D12d, R4, R9, R12)
+Nothing is touched before step 1, so a refused change leaves everything as it
+was. A change is refused only on a **definite** answer, never because something
+is slow.
+
+| Check | add-node | remove-node |
+|---|---|---|
+| No change is running (else `ERR change in progress: <op> <addr>`) | ✓ | ✓ |
+| `<addr>` is a valid `host:port` | ✓ | ✓ |
+| `<addr>` is not a member / is a member | not a member | a member |
+| It is not the last member (its keys would have nowhere to go) | | ✓ |
+| The new node answers, reports 0 keys, and is at epoch 0 or already has `<addr>` as its ID (a removed node being added back) | ✓ | |
+| Every member answers, is at the coordinator's epoch E, and reports its own address as its ID | ✓ | ✓ |
+
+The last row catches a node that was restarted by hand, and the identity row
+catches adding a member a second time under another name (such as `localhost:7001`
+for `127.0.0.1:7001`), which would otherwise be refused forever at step 4.
+
+### Exit codes (D12b)
+| Exit | When |
+|---|---|
+| 0 | The change finished |
+| 1 | Refused (validation, or another change running), or failed; the reason is printed |
+| 2 | Usage error |
+
+A second change while one is running is rejected at once, not queued.
+
+### `cluster-ctl status` (D6c, D12f)
+Shows the current epoch, every member with its key count, and the change in
+progress, for example:
+
+```
+add-node 127.0.0.1:7101 · Copying · 37/41 keys · 0.12s
+```
+
+with the operation and node, the phase (the D12a state, or `stuck: <reason>`),
+sources and targets, keys copied out of keys frozen (the snapshot sizes from the
+PREPARE acks), and the elapsed time. It also shows how the last change ended
+(finished, or refused and why). `--json` carries the same fields.
+
+Between a key's import and its source's drop, both nodes hold a copy, so key
+counts can briefly add up to more than the number of keys. Only one of them
+serves it (I1).
 
 ## 11. Limits and later work
-_TODO_
+- **The whole moving set is frozen for the whole copy.** A moving key stalls for
+  as long as it takes to copy every moving key, not only itself. The design is
+  "B-ready": if experiment D13 shows stalls that aren't brief, a live copy with a
+  catch-up phase can run first, ending in exactly this freeze on a much smaller
+  set (D10a).
+- **One request per connection to a node** is required, not just a choice:
+  the safe-retry rule for removed nodes depends on it (section 6). Pipelining
+  would need a new argument.
+- **A write whose outcome is unknown** (the connection to a member broke after
+  sending) becomes a G11 error for the client instead of a retry (R5, D11e). The
+  failure model says this doesn't happen.
+- **Very large values.** EXPORT and IMPORT chunks are limited by bytes, but a
+  single value is copied in one piece, so a value bigger than one internal
+  message could not be moved. mrc-check's lists stop at 300 items, far below the
+  limits. The M3 plan fixes the exact limits.
+- **The coordinator is a single process** that keeps everything in memory.
+- **No DEL:** the proof relies on data never shrinking (section 8, I2.6). Adding
+  a delete command would need the copy to carry deletions.
 
 ## 12. How the tests prove it
-_TODO_
+Each risky step has a test that reproduces it on purpose, using the delaying
+proxy (D7c) to hold or slow traffic where needed. Every concurrency test passes
+5 times in a row before its milestone merges (D7e).
+
+| What | Test | Proves |
+|---|---|---|
+| Ownership predicate, frozen predicate, source/target/unaffected split | Unit tests over fixed key sets (D7a) | Sections 2, 4 |
+| Node decision order (R6), multi-key EXISTS | Actor tests | Section 4 |
+| A refused push changes nothing | Actor test | D9c, I3 |
+| A key created after PREPARE in a moving range is parked and ends up on the target | Actor + in-process cluster | R1, trace 7c |
+| A parked command is never applied, and is answered `MRCMOVED E+1` at step 6 | Actor test | D10b, I3 |
+| A repeated EXPORT with the same cursor returns the same chunk | Actor test | Section 3 |
+| The step-6 ack waits for the drop; a repeated SETRING during the drop is parked | Actor test | R2, R10 |
+| add-node immediately followed by remove-node keeps every key | In-process cluster | R2, R10, I2 |
+| A late IMPORT or PREPARE after the flip is refused and changes nothing | Proxy holds the first copy, releases it after step 4 or 6 | R3, I2 |
+| Every coordinator phase in order; a second change rejected while one runs | Coordinator tests | D12a, D12b |
+| Each validation failure leaves the ring and every node untouched | Coordinator tests, one per row of section 10 | D12d, R4, R9 |
+| A slow node at validation is waited for, not refused | Proxy delays its replies | R12 |
+| A transient connection failure during a step is retried and the change completes | Proxy drops the connection | D12e, R3 |
+| An error reply shows `stuck: <reason>` in status | Coordinator test | R4 |
+| cluster-ctl disconnecting mid-change doesn't stop it | Coordinator test | D12c |
+| A refusal, then a successful retry, is applied exactly once | Router test | D11a |
+| A push on a frozen key is retried at the target exactly once | Router + proxy | 7a, I3 |
+| A paused router resumed after a full migration catches up with no client error | Proxy holds the router's traffic | 7a |
+| A stopped removed node's pooled connection leads to a safe retry; a fetch started before the failure isn't used | Router + proxy | 7b, R11 |
+| A SET whose connection broke after sending is not retried | Router + proxy | R5 |
+| The retry budget starts at the first refusal | Router test | R7 |
+| A router two changes behind, refused with an unpublished epoch, retries on the published ring at once | Router + proxy (hold step 4 of the second change) | R13 |
+| The whole thing, black box | `scripts/check.sh` (mrc-check): default schedule with 1 router (M3), 2 routers with one paused (M4) | Sections 1, 8 |
