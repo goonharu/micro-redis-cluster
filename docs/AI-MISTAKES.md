@@ -13,3 +13,108 @@ or the tester agent.
 - **How we caught it:** (test, checker run, review, reasoning)
 - **Fix:**
 -->
+
+## Design mistakes in the migration protocol (architect chat), caught on paper in M2
+
+These were all found before any migration code existed, by the builder reviewing
+D8-D12 while writing `docs/MIGRATION.md`. Fixes are R1-R13 in `DECISIONS.md`.
+The story worth telling: an AI's design had holes, an AI review found them, and
+the AI's own fixes created a new hole that a second review pass caught.
+
+## AI-1: Freezing a list of keys instead of a range of positions (H1)
+- **Date:** 2026-12-03
+- **Who:** architect chat (D10)
+- **What it suggested or did:** at PREPARE, the source freezes "exactly the keys it will lose" and "the set of keys to export is fixed".
+- **Why it was wrong:** a key that doesn't exist yet isn't in that set. `PREPARE E+1` reaches S; then `RPUSH n x` arrives for a NEW key n in a moving range. n isn't in the frozen list, S still owns it under E, so S applies it and the client gets `:1`. EXPORT walks the old list, so n is never copied; at step 6 S drops or refuses n, and T never had it. An acknowledged write is lost.
+- **How we caught it:** builder's M2 review, tracing a key created during the freeze.
+- **Fix:** R1: "frozen" is a per-command test on the key's position, `owns(E,key) && !owns(E+1,key)`. Only the export cursor walks a snapshot, which is complete because no new key can appear in a frozen range.
+
+## AI-2: Dropping moved keys after acknowledging (H2)
+- **Date:** 2026-12-03
+- **Who:** architect chat (D10 step 6)
+- **What it suggested or did:** the source drops moved keys "in chunks" after step 6, and the change finishes at step 7 without waiting for the drop.
+- **Why it was wrong:** `add-node T` moves k from S to T and finishes while S still has drop chunks queued. `remove-node T` starts at once and imports k (with four new pushes) back into S. S's leftover drop chunk from the first change then deletes k: four acknowledged pushes lost.
+- **How we caught it:** builder's M2 review, tracing two back-to-back changes.
+- **Fix:** R2: the step-6 acknowledgement waits until the drop has finished (still done in short actor steps).
+
+## AI-3: No epoch guard on IMPORT and PREPARE (H3)
+- **Date:** 2026-12-03
+- **Who:** architect chat (D10, D12e)
+- **What it suggested or did:** "a failed step is retried", without defining failure or guarding against late copies.
+- **Why it was wrong:** the coordinator gives up on a slow `IMPORT E+1 k [a,b]` on connection 1 and resends it on connection 2. The change goes on, T installs E+1 and applies `RPUSH k y` -> `[a,b,y]`. Connection 1's old IMPORT finally reaches T and overwrites k with `[a,b]`: y is lost. A late PREPARE could likewise leave a stale freeze marker that blocks the next change forever.
+- **How we caught it:** builder's M2 review, checking what "retry" would mean in code (the only existing pattern had a 1s timeout).
+- **Fix:** R3: a node accepts `IMPORT e` / `PREPARE e` only while its epoch is below e; migration calls have no timeouts and are retried only after a connection error.
+
+## AI-4: "SET is idempotent, so retrying it is safe" (H5)
+- **Date:** 2026-12-03
+- **Who:** architect chat (D11a)
+- **What it suggested or did:** after a connection broke mid-request, retry reads AND SET (only pushes were treated as unsafe).
+- **Why it was wrong:** idempotent is not the same as safe to repeat later. `SET k v1` is sent on connection 1, which breaks with the bytes still unread on the node. The router retries on connection 2; client A gets `+OK`. Client B then sets `v2` -> `+OK`. The node finally processes connection 1's bytes and k becomes `v1` again, overwriting a write acknowledged after A's had finished. mrc-check reports a lost write.
+- **How we caught it:** builder's M2 review.
+- **Fix:** R5: a request whose outcome is unknown is never retried, except reads.
+
+## AI-5: The fix for AI-2 reopened it (N1)
+- **Date:** 2026-12-03
+- **Who:** architect chat (R2 combined with D8)
+- **What it suggested or did:** R2 made the step-6 ack wait for the drop; D8 says a SETRING for the node's current epoch is acknowledged at once.
+- **Why it was wrong:** the coordinator's step-6 SETRING is acked late, the connection fails before the ack arrives, and the coordinator retries. The retried SETRING finds the node already at E+1 and is acked immediately, while the drop is still running. AI-2's scenario is back.
+- **How we caught it:** builder's second review pass, checking the R1-R9 fixes against the message table.
+- **Fix:** R10: while a drop is pending, a SETRING for the current epoch is parked until the drop finishes. A SETRING reply always means the node is fully at that epoch.
+
+## AI-6: "A refused router always finds the new epoch at the coordinator" (N4)
+- **Date:** 2026-12-03
+- **Who:** architect chat (D10e reasoning, R8); the builder also missed it in two review passes
+- **What it suggested or did:** after `-MRCMOVED N`, keep fetching until the coordinator publishes an epoch >= N.
+- **Why it was wrong:** targets install E+1 at step 4, before E+1 is published at step 5. A router two changes behind is refused by such a target with `MRCMOVED E+1` while the coordinator still publishes E, so it fetches in a tight loop, and a key that isn't even moving stalls until step 5, although ring E already routed it to its correct owner.
+- **How we caught it:** builder, while writing the progress argument of the proof (section 8).
+- **Fix:** R13 (replaces R8): any fetched ring newer than the view is installed and tried; only if refused again with nothing newer does the router back off and fetch again.
+
+## Builder mistakes, caught by testing
+
+## AI-7: Tests that asserted the wrong Redis error (M0)
+- **Date:** 2026-12-02
+- **Who:** builder (M0)
+- **What it suggested or did:** `SELECT 9223372036854775807` and `SELECT -9223372036854775808` were tested to return `ERR SELECT is not allowed in cluster mode`.
+- **Why it was wrong:** Redis reads the index as a 32-bit int: real Redis 8.10.2 in cluster mode returns `ERR value is out of range, value must between -2147483648 and 2147483647` for anything outside 32 bits. The tests passed because they encoded the same wrong belief as the code.
+- **How we caught it:** running the real Redis in cluster mode before confirming S13.
+- **Fix:** S13 lists the four checks in Redis's order with exact texts; boundary tests at 2^31 and 2^63.
+
+## AI-8: A port race in tests, reported as passing (M1)
+- **Date:** 2026-12-03
+- **Who:** builder (M1 steps 4, 9, 10)
+- **What it suggested or did:** tests found a free port, released it, then started a node on it, and the builder reported "5 of 5 runs passing" (D7e).
+- **Why it was wrong:** between the release and the bind, another process can take the port: a time-of-check/time-of-use race. It failed 4 of 60 runs; 5 clean runs can't catch a 1-in-15 failure.
+- **How we caught it:** the builder noticed while writing a later step and ran the tests many more times.
+- **Fix:** nodes bind port 0 and tests read the real port from the log (0 failures in 100 runs); D7e note forbids the pattern.
+
+## AI-9: "A bound but non-listening port refuses connections" (M1)
+- **Date:** 2026-12-03
+- **Who:** builder (M1 steps 11-13)
+- **What it suggested or did:** simulated a dead node with a port that was bound but not listening, assuming connections would be refused at once.
+- **Why it was wrong:** on macOS such a connection hangs (7.8s measured). The tests passed, just slowly and close to their 10s limits.
+- **How we caught it:** a new test with a 500ms limit failed every time.
+- **Fix:** dead addresses use `127.0.0.1:1`, which refuses in about 4ms.
+
+## AI-10: A doc comment claiming checks the tests didn't do (Mini 2, found in M0)
+- **Date:** 2026-12-01
+- **Who:** the Mini 2 builder agent
+- **What it suggested or did:** a doc comment said the storage tests checked the "no empty lists" invariant.
+- **Why it was wrong:** the test helper never checked it.
+- **How we caught it:** the M0 builder read the code against its documentation while copying it.
+- **Fix:** every storage test command now goes through a helper that asserts no empty list is left behind.
+
+## AI-11: Over-engineering from a misread failure model (setup)
+- **Date:** 2026-12-01
+- **Who:** builder (first sanity check)
+- **What it suggested or did:** "the node applied the push but the reply got lost", so push retries need request IDs and deduplication on the node.
+- **Why it was wrong:** the spec's failure model says the network delivers every message, perhaps slowly, and nothing crashes: replies are late, never lost. The real hazard is a router that gives up waiting and retries.
+- **How we caught it:** asked to re-check against the failure model in the spec.
+- **Fix:** Q7 -> D11/R5: no request timeouts; pushes are retried only after a refusal or a failure that proves nothing was applied.
+
+## AI-12: Blaming the user's editor for my own file-sync slip (process)
+- **Date:** 2026-12-01
+- **Who:** architect chat
+- **What it suggested or did:** after several edits to `DECISIONS.md` seemed to be "reverted" on the user's Mac, suggested an open editor was saving an old copy over them.
+- **Why it was wrong:** the file-copy tool read the architect chat's edited file before it was fully written, so each write delivered the PREVIOUS version. The editor was innocent.
+- **How we caught it:** checking the file size on the Mac right after a write: it matched the previous edit, not the new one.
+- **Fix:** wait a few seconds after writing, then verify the size on the Mac after every write.
