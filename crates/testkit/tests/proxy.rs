@@ -260,6 +260,50 @@ async fn a_reply_hold_waits_for_that_command_only_anywhere_on_a_connection() {
     expect(&mut a2, ":2\r\n").await;
 }
 
+// --- M4-G8: a target the proxy cannot reach yet is retried ---
+
+/// An address with nothing listening on it (yet).
+async fn free_addr() -> std::net::SocketAddr {
+    let spare = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    spare.local_addr().unwrap()
+}
+
+/// Wait until the proxy has failed to reach its target at least once.
+async fn a_connect_failed(proxy: &Proxy) {
+    within(async {
+        while proxy.connect_failures() == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_target_not_reachable_yet_is_retried_while_the_caller_waits() {
+    let target = free_addr().await;
+    let proxy = Proxy::start(target).await;
+    let mut a = within(TcpStream::connect(proxy.addr())).await.unwrap();
+    a.write_all(PING.as_bytes()).await.unwrap();
+    a_connect_failed(&proxy).await;
+    // The caller is still connected, waiting, as on a slow network.
+    assert_nothing_arrived(&a);
+
+    let server = TcpListener::bind(target).await.unwrap();
+    let (mut b, _) = within(server.accept()).await.unwrap();
+    expect(&mut b, PING).await;
+    b.write_all(b"+PONG\r\n").await.unwrap();
+    expect(&mut a, "+PONG\r\n").await;
+}
+
+#[tokio::test]
+async fn stop_closes_a_caller_waiting_for_its_target() {
+    let proxy = Proxy::start(free_addr().await).await;
+    let mut a = within(TcpStream::connect(proxy.addr())).await.unwrap();
+    a_connect_failed(&proxy).await;
+    proxy.stop();
+    expect_closed(&mut a).await;
+}
+
 #[tokio::test]
 async fn stop_closes_open_and_new_connections() {
     let (proxy, server) = setup().await;

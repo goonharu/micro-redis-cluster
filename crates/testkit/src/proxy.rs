@@ -52,7 +52,7 @@ pub struct Proxy {
     cuts: watch::Sender<u64>,
     /// Set by `stop`: every new connection is closed at once.
     stopped: Arc<AtomicBool>,
-    /// How often the proxy's own connect to the target failed (M4-G6).
+    /// How often the proxy's own connect to the target failed (M4-G6, G8).
     connect_failures: Arc<AtomicU64>,
 }
 
@@ -85,35 +85,38 @@ impl Proxy {
                     drop(inbound);
                     continue;
                 }
-                // A target that cannot be reached closes the connection.
-                // The caller is already connected (the OS accepted it), so
-                // closing it now looks like a connection that broke after
-                // sending, not like a failed connect (M4-G6).
-                let outbound = match TcpStream::connect(target).await {
-                    Ok(outbound) => outbound,
-                    Err(err) => {
-                        connect_failures.fetch_add(1, Ordering::SeqCst);
-                        warn!(%target, %err, "proxy could not connect to its target; closing the caller");
-                        continue;
-                    }
-                };
-                inbound.set_nodelay(true).unwrap();
-                outbound.set_nodelay(true).unwrap();
                 let conn = Arc::new(Conn {
                     first: OnceLock::new(),
                     unanswered: Mutex::new(Some(VecDeque::new())),
                     opened_at,
                     cuts: cuts.subscribe(),
                 });
-                let (in_read, in_write) = inbound.into_split();
-                let (out_read, out_write) = outbound.into_split();
-                tokio::spawn(forward_requests(
-                    in_read,
-                    out_write,
-                    requests.clone(),
-                    Arc::clone(&conn),
-                ));
-                tokio::spawn(forward_replies(out_read, in_write, replies.clone(), conn));
+                let (requests, replies) = (requests.clone(), replies.clone());
+                let connect_failures = Arc::clone(&connect_failures);
+                // In a task of its own, so a slow target never holds up the
+                // next caller.
+                tokio::spawn(async move {
+                    // The caller is already connected (the OS accepted it):
+                    // closing it now would look like a connection that broke
+                    // after sending. So it waits, as on a slow network, while
+                    // the proxy tries again (M4-G8). A cut or stop meanwhile
+                    // closes it like any cut connection.
+                    let outbound = tokio::select! {
+                        outbound = connect_until_done(target, &connect_failures) => outbound,
+                        () = conn.cut() => return,
+                    };
+                    inbound.set_nodelay(true).unwrap();
+                    outbound.set_nodelay(true).unwrap();
+                    let (in_read, in_write) = inbound.into_split();
+                    let (out_read, out_write) = outbound.into_split();
+                    tokio::spawn(forward_requests(
+                        in_read,
+                        out_write,
+                        requests,
+                        Arc::clone(&conn),
+                    ));
+                    forward_replies(out_read, in_write, replies, conn).await;
+                });
             }
         });
         proxy
@@ -156,8 +159,8 @@ impl Proxy {
             .send_modify(|state| state.replies_to.push(name));
     }
 
-    /// How often the proxy failed to connect to its target, and so closed a
-    /// caller it had already accepted (M4-G6).
+    /// How often the proxy failed to connect to its target. Each failure is
+    /// retried while the caller waits (M4-G8).
     pub fn connect_failures(&self) -> u64 {
         self.connect_failures.load(Ordering::SeqCst)
     }
@@ -356,6 +359,28 @@ impl Conn {
         let opened_at = self.opened_at;
         if cuts.wait_for(|cuts| *cuts > opened_at).await.is_err() {
             pending::<()>().await;
+        }
+    }
+}
+
+/// First pause after a failed connect to the target, and the longest
+/// (M4-G8: short, so a stall that clears is noticed soon).
+const CONNECT_RETRY_FIRST: Duration = Duration::from_millis(10);
+const CONNECT_RETRY_MAX: Duration = Duration::from_millis(100);
+
+/// Connect to `target`, trying again after every failure (each one counted
+/// and logged) until it works.
+async fn connect_until_done(target: SocketAddr, failures: &AtomicU64) -> TcpStream {
+    let mut pause = CONNECT_RETRY_FIRST;
+    loop {
+        match TcpStream::connect(target).await {
+            Ok(outbound) => return outbound,
+            Err(err) => {
+                let failures = failures.fetch_add(1, Ordering::SeqCst) + 1;
+                warn!(%target, %err, failures, "proxy could not connect to its target; retrying");
+                sleep(pause).await;
+                pause = (pause * 2).min(CONNECT_RETRY_MAX);
+            }
         }
     }
 }
