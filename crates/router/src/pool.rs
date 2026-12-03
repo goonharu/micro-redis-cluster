@@ -18,12 +18,22 @@ use tracing::warn;
 /// goes on waiting: there are no request timeouts (Q7).
 const SLOW: Duration = Duration::from_secs(1);
 
-/// The node could not be reached, or the connection failed before a complete
-/// reply. Whether the command was applied is unknown, so it must not be
-/// retried (Q7, D11).
+/// Why a request got no reply from the node, and so whether the node may
+/// have applied it (D11a; the builder note under D11 asks the pool to keep
+/// the two apart).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-#[error("storage node unavailable")]
-pub struct Unavailable;
+pub enum Failure {
+    /// The command never reached the node: connecting failed (Q9), or the
+    /// node turned the new connection away over its cap without reading it
+    /// (M3-G11). Not applied.
+    #[error("not sent: the node could not be reached")]
+    NotSent,
+    /// The connection failed while the command was being written or after,
+    /// before a complete reply. Whether it was applied is unknown, unless the
+    /// node is no longer a member (Q12).
+    #[error("sent: the connection failed before a complete reply")]
+    AfterSend,
+}
 
 /// The connections to one node.
 #[derive(Debug)]
@@ -48,28 +58,44 @@ impl NodePool {
     /// The connection goes back to the pool only after a complete reply. On
     /// any error, or if the returned future is dropped, it is closed: its late
     /// reply must never go to another request.
-    pub async fn request(&self, args: Vec<Bytes>) -> Result<Frame, Unavailable> {
+    pub async fn request(&self, args: Vec<Bytes>) -> Result<Frame, Failure> {
         match self.warn_if_slow(self.exchange(args)).await {
             Ok(reply) => Ok(reply),
-            Err(err) => {
-                warn!(node = %self.addr, %err, "node unavailable");
-                Err(Unavailable)
+            Err((failure, err)) => {
+                warn!(node = %self.addr, %err, %failure, "node unavailable");
+                Err(failure)
             }
         }
     }
 
-    async fn exchange(&self, args: Vec<Bytes>) -> io::Result<Frame> {
+    async fn exchange(&self, args: Vec<Bytes>) -> Result<Frame, (Failure, io::Error)> {
         // A statement of its own, so the lock is released before any await.
         let idle = self.idle().pop();
-        let mut client = match idle {
-            Some(client) => client,
-            None => Client::connect(&*self.addr).await?,
+        let (mut client, fresh) = match idle {
+            Some(client) => (client, false),
+            None => match Client::connect(&*self.addr).await {
+                Ok(client) => (client, true),
+                Err(err) => return Err((Failure::NotSent, err)),
+            },
         };
-        let reply = client.command(args).await?;
+        // Once writing has begun, the node may have the command, even if the
+        // write itself failed part-way.
+        let reply = client
+            .command(args)
+            .await
+            .map_err(|err| (Failure::AfterSend, err))?;
         if reply == Frame::Error(Bytes::from_static(OVER_CAP.as_bytes())) {
             // The node turned the connection away: not a reply to the command,
-            // and not for the client to see.
-            return Err(io::Error::other(OVER_CAP));
+            // and not for the client to see. It does so only on accepting,
+            // before reading anything (M3-G11), so on a fresh connection the
+            // command was not applied. A connection it had already served
+            // never gets it; if one did, nothing is assumed.
+            let failure = if fresh {
+                Failure::NotSent
+            } else {
+                Failure::AfterSend
+            };
+            return Err((failure, io::Error::other(OVER_CAP)));
         }
         if client.is_usable() {
             self.idle().push(client);
@@ -120,7 +146,7 @@ mod tests {
     }
 
     /// Send `GET key` through the pool in its own task.
-    fn get(pool: &Arc<NodePool>, key: &'static str) -> JoinHandle<Result<Frame, Unavailable>> {
+    fn get(pool: &Arc<NodePool>, key: &'static str) -> JoinHandle<Result<Frame, Failure>> {
         let pool = Arc::clone(pool);
         tokio::spawn(async move {
             let args = ["GET", key].map(|arg| Bytes::from_static(arg.as_bytes()));
@@ -143,11 +169,11 @@ mod tests {
         assert_eq!(String::from_utf8_lossy(&buf), expected);
     }
 
-    async fn result(task: JoinHandle<Result<Frame, Unavailable>>) -> Result<Frame, Unavailable> {
+    async fn result(task: JoinHandle<Result<Frame, Failure>>) -> Result<Frame, Failure> {
         timeout(LIMIT, task).await.expect("no result").unwrap()
     }
 
-    fn bulk(text: &'static str) -> Result<Frame, Unavailable> {
+    fn bulk(text: &'static str) -> Result<Frame, Failure> {
         Ok(Frame::Bulk(Bytes::from_static(text.as_bytes())))
     }
 
@@ -199,7 +225,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_failed_connection_is_not_reused() {
+    async fn a_connection_failing_after_sending_is_after_send_and_not_reused_d11a() {
         // Closed without a reply, closed inside one, and a malformed one.
         for partial in [&b""[..], b"$5\r\nab", b"nonsense\r\n"] {
             let (node, pool) = setup().await;
@@ -208,7 +234,7 @@ mod tests {
             expect_get(&mut conn, "a").await;
             conn.write_all(partial).await.unwrap();
             drop(conn);
-            assert_eq!(result(first).await, Err(Unavailable), "{partial:?}");
+            assert_eq!(result(first).await, Err(Failure::AfterSend), "{partial:?}");
 
             let next = get(&pool, "b");
             let mut conn = accept(&node).await;
@@ -252,14 +278,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_node_over_its_cap_is_unavailable() {
+    async fn a_node_over_its_cap_on_a_new_connection_is_not_sent_m3_g11() {
         let (node, pool) = setup().await;
         let first = get(&pool, "a");
         let mut conn = accept(&node).await;
         expect_get(&mut conn, "a").await;
         let refusal = b"-ERR max number of clients reached\r\n";
         conn.write_all(refusal).await.unwrap();
-        assert_eq!(result(first).await, Err(Unavailable));
+        assert_eq!(result(first).await, Err(Failure::NotSent));
 
         // Dropped, although the node had not closed it yet.
         let next = get(&pool, "b");
@@ -270,9 +296,40 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreachable_node_is_unavailable() {
+    async fn an_unreachable_node_is_not_sent_q9() {
         let pool = Arc::new(NodePool::new(REFUSING.into()));
-        assert_eq!(result(get(&pool, "a")).await, Err(Unavailable));
+        assert_eq!(result(get(&pool, "a")).await, Err(Failure::NotSent));
+    }
+
+    #[tokio::test]
+    async fn over_cap_on_a_connection_already_served_is_after_send() {
+        let (node, pool) = setup().await;
+        let first = get(&pool, "a");
+        let mut conn = accept(&node).await;
+        expect_get(&mut conn, "a").await;
+        conn.write_all(b"$1\r\n1\r\n").await.unwrap();
+        assert_eq!(result(first).await, bulk("1"));
+        // A real node never does this; if one did, nothing is assumed.
+        let next = get(&pool, "b");
+        expect_get(&mut conn, "b").await;
+        conn.write_all(b"-ERR max number of clients reached\r\n")
+            .await
+            .unwrap();
+        assert_eq!(result(next).await, Err(Failure::AfterSend));
+    }
+
+    #[tokio::test]
+    async fn a_pooled_connection_the_node_closed_is_after_send() {
+        let (node, pool) = setup().await;
+        let first = get(&pool, "a");
+        let mut conn = accept(&node).await;
+        expect_get(&mut conn, "a").await;
+        conn.write_all(b"$1\r\n1\r\n").await.unwrap();
+        assert_eq!(result(first).await, bulk("1"));
+        drop(conn);
+        // The pool reuses the closed connection: the failure comes after the
+        // write, so the outcome is unknown, not "never sent".
+        assert_eq!(result(get(&pool, "b")).await, Err(Failure::AfterSend));
     }
 
     #[tokio::test]
