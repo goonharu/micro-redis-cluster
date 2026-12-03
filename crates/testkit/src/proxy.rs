@@ -16,7 +16,7 @@ use std::collections::VecDeque;
 use std::future::pending;
 use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -28,6 +28,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 use tokio::time::sleep;
 use tokio_util::codec::Decoder;
+use tracing::warn;
 
 use crate::within;
 
@@ -51,6 +52,8 @@ pub struct Proxy {
     cuts: watch::Sender<u64>,
     /// Set by `stop`: every new connection is closed at once.
     stopped: Arc<AtomicBool>,
+    /// How often the proxy's own connect to the target failed (M4-G6).
+    connect_failures: Arc<AtomicU64>,
 }
 
 impl Proxy {
@@ -64,10 +67,12 @@ impl Proxy {
             replies: Gate::default(),
             cuts: watch::Sender::new(0),
             stopped: Arc::default(),
+            connect_failures: Arc::default(),
         };
         let (requests, replies) = (proxy.requests.clone(), proxy.replies.clone());
         let cuts = proxy.cuts.clone();
         let stopped = Arc::clone(&proxy.stopped);
+        let connect_failures = Arc::clone(&proxy.connect_failures);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 // Read before anything else: a cut or stop from here on cuts
@@ -80,8 +85,16 @@ impl Proxy {
                     continue;
                 }
                 // A target that cannot be reached closes the connection.
-                let Ok(outbound) = TcpStream::connect(target).await else {
-                    continue;
+                // The caller is already connected (the OS accepted it), so
+                // closing it now looks like a connection that broke after
+                // sending, not like a failed connect (M4-G6).
+                let outbound = match TcpStream::connect(target).await {
+                    Ok(outbound) => outbound,
+                    Err(err) => {
+                        connect_failures.fetch_add(1, Ordering::SeqCst);
+                        warn!(%target, %err, "proxy could not connect to its target; closing the caller");
+                        continue;
+                    }
                 };
                 inbound.set_nodelay(true).unwrap();
                 outbound.set_nodelay(true).unwrap();
@@ -140,6 +153,12 @@ impl Proxy {
         self.replies
             .0
             .send_modify(|state| state.replies_to.push(name));
+    }
+
+    /// How often the proxy failed to connect to its target, and so closed a
+    /// caller it had already accepted (M4-G6).
+    pub fn connect_failures(&self) -> u64 {
+        self.connect_failures.load(Ordering::SeqCst)
     }
 
     /// Close the caller's side of every open connection: the caller sees the
