@@ -6,6 +6,7 @@ pub mod command;
 pub mod connection;
 pub mod info;
 pub mod logging;
+pub mod migration;
 pub mod resp;
 pub mod ring;
 pub mod ring_info;
