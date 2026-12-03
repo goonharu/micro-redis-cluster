@@ -108,3 +108,59 @@ async fn prepare_arguments_are_checked_like_setring() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn export_answers_the_snapshot_in_chunks_over_the_wire() {
+    let addr = start_bare().await;
+    let a = addr.to_string();
+    let (old, new) = (
+        Ring::new([a.as_str(), B], 100),
+        Ring::new([a.as_str(), B, C], 100),
+    );
+    let gone = (0..)
+        .map(|i| format!("m{i}"))
+        .find(|key| migration::is_frozen(&old, &new, &a, key.as_bytes()))
+        .unwrap();
+    let mut members = vec![a.clone(), B.to_owned()];
+    members.sort();
+    let mut setring = vec![
+        "MRC.SETRING".to_owned(),
+        a.clone(),
+        "1".into(),
+        "100".into(),
+    ];
+    setring.extend(members.iter().cloned());
+    members.push(C.to_owned());
+    members.sort();
+    let mut prepare = vec![
+        "MRC.PREPARE".to_owned(),
+        a.clone(),
+        "2".into(),
+        "100".into(),
+    ];
+    prepare.extend(members);
+
+    let mut c = Client::connect(addr).await;
+    c.cmd(&strs(&setring), ":1\r\n").await;
+    c.cmd(&["RPUSH", &gone, "a", "b"], ":2\r\n").await;
+    c.cmd(
+        &["MRC.EXPORT", "2", "0", "256"],
+        "-ERR mrc.export: not frozen for epoch 2\r\n",
+    )
+    .await;
+    c.cmd(&strs(&prepare), ":1\r\n").await;
+    let entry = format!(
+        "*3\r\n${}\r\n{gone}\r\n$4\r\nlist\r\n*2\r\n$1\r\na\r\n$1\r\nb\r\n",
+        gone.len()
+    );
+    c.cmd(
+        &["MRC.EXPORT", "2", "0", "256"],
+        &format!("*2\r\n:0\r\n*1\r\n{entry}"),
+    )
+    .await;
+    c.cmd(
+        &["MRC.EXPORT", "2", "0", "0"],
+        "-ERR mrc.export: count must be an integer from 1 to 1024\r\n",
+    )
+    .await;
+}

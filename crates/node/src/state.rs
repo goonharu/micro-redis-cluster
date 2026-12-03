@@ -14,7 +14,8 @@ use mrc_common::resp::Frame;
 use mrc_common::ring::{NodeId, Ring, key_position};
 use mrc_common::ring_info::RingInfo;
 use mrc_common::ring_push::RingPush;
-use tracing::{debug, info, warn};
+use mrc_common::transfer::{self, Chunk, ChunkLimit, Entry, ExportRequest};
+use tracing::{debug, error, info, warn};
 
 use crate::db::Db;
 
@@ -265,6 +266,88 @@ impl<W> NodeState<W> {
         }
     }
 
+    /// `MRC.EXPORT E+1 <cursor> <count>` (step 2): the snapshot's entries
+    /// from `cursor` on, with their whole current values, within `count` keys
+    /// and the shared chunk limits. Read-only, so a repeat gets the same chunk:
+    /// the snapshot is fixed and its keys are frozen (section 3).
+    ///
+    /// Guards: only while frozen for E+1. A list too long to move at all is
+    /// an error once it is the next entry (M3-G6), so the coordinator shows it
+    /// as stuck.
+    pub fn export(&self, request: ExportRequest) -> Frame {
+        let freeze = match &self.freeze {
+            Some(freeze) if freeze.next.epoch() == request.epoch => freeze,
+            _ => {
+                warn!(
+                    epoch = request.epoch,
+                    "export while not frozen for it refused"
+                );
+                return export_error(format!("not frozen for epoch {}", request.epoch));
+            }
+        };
+        let snapshot = &freeze.snapshot;
+        let start = match usize::try_from(request.cursor) {
+            Ok(start) if start <= snapshot.len() => start,
+            _ => {
+                warn!(
+                    cursor = request.cursor,
+                    keys = snapshot.len(),
+                    "export cursor past the end"
+                );
+                return export_error(format!(
+                    "cursor {} is past the end of the snapshot of {} keys",
+                    request.cursor,
+                    snapshot.len()
+                ));
+            }
+        };
+        let mut limit = ChunkLimit::new(request.count);
+        let mut entries = Vec::new();
+        for (index, key) in snapshot.iter().enumerate().skip(start) {
+            let Some(value) = self.db.value(key) else {
+                // No command deletes a key, and a frozen key is never applied.
+                error!(index, "a snapshot key is gone");
+                return export_error(format!("the snapshot key at {index} is gone"));
+            };
+            if !transfer::is_movable(value) {
+                if !entries.is_empty() {
+                    break;
+                }
+                error!(
+                    index,
+                    items = transfer::value_count(value),
+                    "a list too long to move (M3-G6)"
+                );
+                return export_error(format!(
+                    "the key at {index} is a list of {} items; at most {} can move",
+                    transfer::value_count(value),
+                    transfer::MAX_MOVABLE_LIST
+                ));
+            }
+            let entry = Entry {
+                key: key.clone(),
+                value: value.clone(),
+            };
+            if !limit.admit(entry.bytes(), entry.values()) {
+                break;
+            }
+            entries.push(entry);
+        }
+        let end = start + entries.len();
+        let next = if end < snapshot.len() {
+            u64::try_from(end).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        debug!(
+            cursor = request.cursor,
+            keys = entries.len(),
+            next,
+            "exported a chunk"
+        );
+        Chunk { next, entries }.to_frame()
+    }
+
     /// What `MRC.INFO` reports.
     pub fn snapshot(&self) -> Snapshot {
         Snapshot {
@@ -281,6 +364,10 @@ fn snapshot_size(snapshot: &[Bytes]) -> Frame {
 
 fn prepare_error(reason: String) -> Frame {
     Frame::Error(format!("ERR mrc.prepare: {reason}").into())
+}
+
+fn export_error(reason: String) -> Frame {
+    Frame::Error(format!("ERR mrc.export: {reason}").into())
 }
 
 #[cfg(test)]
@@ -673,5 +760,183 @@ mod tests {
         assert_eq!(setring(&mut node, push(A, 1, OLD)), Frame::Integer(1));
         assert_eq!(node.snapshot().epoch, 1);
         assert_eq!(node.freeze.as_ref().unwrap().parked, vec![1]);
+    }
+
+    // --- EXPORT (step 2, M3-G6) ---
+
+    fn export(node: &NodeState<u32>, epoch: i64, cursor: u64, count: usize) -> Frame {
+        node.export(ExportRequest {
+            epoch,
+            cursor,
+            count,
+        })
+    }
+
+    fn chunk(node: &NodeState<u32>, cursor: u64, count: usize) -> Chunk {
+        Chunk::from_frame(&export(node, 2, cursor, count)).unwrap()
+    }
+
+    fn export_err(text: &str) -> Frame {
+        Frame::Error(format!("ERR mrc.export: {text}").into())
+    }
+
+    /// Node A frozen for NEW, holding `moving(0..n)` (strings and lists) and
+    /// a staying key.
+    fn frozen_with(n: usize) -> (NodeState<u32>, Vec<Entry>) {
+        let mut node = source(&[&staying()]);
+        let mut expected = Vec::new();
+        for i in 0..n {
+            let key = moving(i);
+            let value = if i % 2 == 0 {
+                run(&mut node, set(&key));
+                transfer::Value::String(b("v"))
+            } else {
+                run(&mut node, rpush(&key, "a"));
+                run(&mut node, rpush(&key, "b"));
+                transfer::Value::List([b("a"), b("b")].into())
+            };
+            expected.push(Entry {
+                key: b(&key),
+                value,
+            });
+        }
+        let reply = node.prepare(push(A, 2, NEW));
+        assert_eq!(reply, Frame::Integer(i64::try_from(n).unwrap()));
+        (node, expected)
+    }
+
+    fn sorted(mut entries: Vec<Entry>) -> Vec<Entry> {
+        entries.sort_by(|x, y| x.key.cmp(&y.key));
+        entries
+    }
+
+    #[test]
+    fn export_walks_the_whole_snapshot_in_chunks() {
+        let (node, expected) = frozen_with(7);
+        let (mut cursor, mut got, mut chunks) = (0, Vec::new(), 0);
+        loop {
+            let chunk = chunk(&node, cursor, 3);
+            assert!(!chunk.entries.is_empty() && chunk.entries.len() <= 3);
+            got.extend(chunk.entries);
+            chunks += 1;
+            if chunk.next == 0 {
+                break;
+            }
+            cursor = chunk.next;
+        }
+        assert_eq!(chunks, 3);
+        assert_eq!(sorted(got), sorted(expected));
+    }
+
+    #[test]
+    fn a_repeated_export_gets_the_same_chunk() {
+        let (mut node, _) = frozen_with(5);
+        let first = export(&node, 2, 2, 2);
+        // Other keys change meanwhile; the snapshot does not.
+        run(&mut node, set(&staying()));
+        assert_eq!(export(&node, 2, 2, 2), first);
+        assert_eq!(Chunk::from_frame(&first).unwrap().next, 4);
+    }
+
+    #[test]
+    fn an_empty_snapshot_exports_one_empty_final_chunk() {
+        let (node, _) = frozen_with(0);
+        assert_eq!(
+            chunk(&node, 0, 256),
+            Chunk {
+                next: 0,
+                entries: vec![]
+            }
+        );
+    }
+
+    #[test]
+    fn export_needs_the_freeze_for_its_epoch() {
+        let mut node = source(&[&moving(0)]);
+        assert_eq!(export(&node, 2, 0, 1), export_err("not frozen for epoch 2"));
+        node.prepare(push(A, 2, NEW));
+        assert_eq!(export(&node, 3, 0, 1), export_err("not frozen for epoch 3"));
+        assert_eq!(chunk(&node, 0, 1).entries.len(), 1);
+        // Released: the freeze is over.
+        let _ = node.set_ring(push(A, 2, NEW));
+        assert_eq!(export(&node, 2, 0, 1), export_err("not frozen for epoch 2"));
+    }
+
+    #[test]
+    fn export_refuses_a_cursor_past_the_end() {
+        let (node, _) = frozen_with(2);
+        assert_eq!(
+            chunk(&node, 2, 1),
+            Chunk {
+                next: 0,
+                entries: vec![]
+            }
+        );
+        assert_eq!(
+            export(&node, 2, 3, 1),
+            export_err("cursor 3 is past the end of the snapshot of 2 keys")
+        );
+        assert_eq!(
+            export(&node, 2, u64::MAX, 1),
+            export_err(&format!(
+                "cursor {} is past the end of the snapshot of 2 keys",
+                u64::MAX
+            ))
+        );
+    }
+
+    #[test]
+    fn a_chunk_keeps_to_the_byte_limit_and_a_big_value_goes_alone() {
+        let mut node = source(&[]);
+        let big = "x".repeat(transfer::CHUNK_BYTES / 2 + 1);
+        for i in 0..3 {
+            let set = Command::Set {
+                key: b(&moving(i)),
+                value: b(&big),
+            };
+            run(&mut node, set);
+        }
+        node.prepare(push(A, 2, NEW));
+        let (mut cursor, mut sizes) = (0, Vec::new());
+        loop {
+            let chunk = chunk(&node, cursor, 256);
+            sizes.push(chunk.entries.len());
+            if chunk.next == 0 {
+                break;
+            }
+            cursor = chunk.next;
+        }
+        assert_eq!(sizes, vec![1, 1, 1]);
+    }
+
+    #[test]
+    fn a_list_too_long_to_move_is_an_error_once_it_is_next_m3_g6() {
+        let mut node = source(&[]);
+        let (long, short) = (moving(0), moving(1));
+        let items = vec![Bytes::new(); transfer::MAX_MOVABLE_LIST + 1];
+        let push_all = Command::Push {
+            key: b(&long),
+            side: Side::Right,
+            values: items,
+        };
+        run(&mut node, push_all);
+        run(&mut node, set(&short));
+        node.prepare(push(A, 2, NEW));
+        // Put the long list second, whatever the map's order was.
+        let freeze = node.freeze.as_mut().unwrap();
+        freeze.snapshot.sort_by_key(|key| *key == b(&long));
+        let at = 1;
+        let reason = format!(
+            "the key at {at} is a list of {} items; at most {} can move",
+            transfer::MAX_MOVABLE_LIST + 1,
+            transfer::MAX_MOVABLE_LIST
+        );
+        // As the next entry: an error, every time.
+        assert_eq!(export(&node, 2, at, 256), export_err(&reason));
+        assert_eq!(export(&node, 2, at, 256), export_err(&reason));
+        // Behind another entry, the chunk stops before it.
+        let first = chunk(&node, 0, 256);
+        assert_eq!((first.entries.len(), first.next), (1, at));
+        assert_eq!(first.entries[0].key, b(&short));
     }
 }

@@ -10,6 +10,7 @@ use mrc_common::command::Command;
 use mrc_common::resp::Frame;
 use mrc_common::ring::NodeId;
 use mrc_common::ring_push::RingPush;
+use mrc_common::transfer::ExportRequest;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug};
 
@@ -37,6 +38,11 @@ pub enum Request {
     /// `MRC.PREPARE` (step 1): freeze the keys that will move away.
     Prepare {
         push: RingPush,
+        reply: oneshot::Sender<Frame>,
+    },
+    /// `MRC.EXPORT` (step 2): the next chunk of the snapshot.
+    Export {
+        request: ExportRequest,
         reply: oneshot::Sender<Frame>,
     },
     /// The node's ID, epoch and key count, for `MRC.INFO` (D6d).
@@ -85,6 +91,7 @@ fn handle(node: &mut State, request: Request) {
             deliver(reply, frame);
         }
         Request::Prepare { push, reply } => deliver(reply, node.prepare(push)),
+        Request::Export { request, reply } => deliver(reply, node.export(request)),
         Request::Info { reply } => {
             if reply.send(node.snapshot()).is_err() {
                 debug!("caller gone before its reply was sent");
@@ -124,6 +131,14 @@ pub async fn set_ring(node: &NodeHandle, push: RingPush) -> Option<Frame> {
 pub async fn prepare(node: &NodeHandle, push: RingPush) -> Option<Frame> {
     let (reply, answer) = oneshot::channel();
     node.send(Request::Prepare { push, reply }).await.ok()?;
+    answer.await.ok()
+}
+
+/// Send `MRC.EXPORT` to the node and wait for the chunk. `None` means the
+/// actor is gone, as for [`call`].
+pub async fn export(node: &NodeHandle, request: ExportRequest) -> Option<Frame> {
+    let (reply, answer) = oneshot::channel();
+    node.send(Request::Export { request, reply }).await.ok()?;
     answer.await.ok()
 }
 
