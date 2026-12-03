@@ -55,6 +55,13 @@ impl Db {
         self.data.keys()
     }
 
+    /// Store `key` with a whole `value`, replacing whatever it held (IMPORT,
+    /// D10 step 3). A list value is never empty (Mini 2 D2b): the wire
+    /// formats refuse one.
+    pub fn store(&mut self, key: Bytes, value: Value) {
+        self.data.insert(key, value);
+    }
+
     /// The whole value of `key`, if it exists.
     pub fn value(&self, key: &[u8]) -> Option<&Value> {
         self.data.get(key)

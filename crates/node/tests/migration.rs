@@ -164,3 +164,44 @@ async fn export_answers_the_snapshot_in_chunks_over_the_wire() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn import_stores_keys_a_target_serves_after_its_setring() {
+    let addr = start_bare().await;
+    let id = addr.to_string();
+    let mut c = Client::connect(addr).await;
+    c.cmd(
+        &[
+            "MRC.IMPORT",
+            "2",
+            "s",
+            "string",
+            "v",
+            "l",
+            "list",
+            "2",
+            "a",
+            "b",
+        ],
+        ":2\r\n",
+    )
+    .await;
+    c.cmd(&["GET", "s"], "-MRCMOVED 0\r\n").await;
+    c.cmd(&["MRC.SETRING", &id, "2", "100", &id], ":2\r\n")
+        .await;
+    c.cmd(&["GET", "s"], "$1\r\nv\r\n").await;
+    c.cmd(&["LRANGE", "l", "0", "-1"], "*2\r\n$1\r\na\r\n$1\r\nb\r\n")
+        .await;
+    // Late: refused (R3). Malformed: refused by the parser.
+    c.cmd(
+        &["MRC.IMPORT", "2", "s", "string", "stale"],
+        "-ERR mrc.import: epoch 2 is not above the node's epoch 2\r\n",
+    )
+    .await;
+    c.cmd(
+        &["MRC.IMPORT", "3", "s", "string", "v", "s", "string", "w"],
+        "-ERR mrc.import: a key appears twice\r\n",
+    )
+    .await;
+    c.cmd(&["GET", "s"], "$1\r\nv\r\n").await;
+}

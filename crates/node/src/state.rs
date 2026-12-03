@@ -14,7 +14,7 @@ use mrc_common::resp::Frame;
 use mrc_common::ring::{NodeId, Ring, key_position};
 use mrc_common::ring_info::RingInfo;
 use mrc_common::ring_push::RingPush;
-use mrc_common::transfer::{self, Chunk, ChunkLimit, Entry, ExportRequest};
+use mrc_common::transfer::{self, Chunk, ChunkLimit, Entry, ExportRequest, ImportRequest};
 use tracing::{debug, error, info, warn};
 
 use crate::db::Db;
@@ -346,6 +346,53 @@ impl<W> NodeState<W> {
             "exported a chunk"
         );
         Chunk { next, entries }.to_frame()
+    }
+
+    /// `MRC.IMPORT E+1 <entry>...` (step 3, targets only): store each entry,
+    /// overwriting any whole value, with no ownership check. The node still
+    /// refuses these keys until it installs E+1 (section 4). The reply is the
+    /// number of keys stored.
+    ///
+    /// Guards: only while the node's epoch is below E+1 (R3), so a late copy
+    /// arriving after the flip can never overwrite newer client writes. A
+    /// fresh node (epoch 0) accepts it: that is an added node. Never on a
+    /// frozen source (M3-G14): a source is never a target in the same change,
+    /// so that would be a coordinator bug, shown as stuck.
+    pub fn import(&mut self, request: ImportRequest) -> Frame {
+        if let Some(freeze) = &self.freeze {
+            warn!(
+                frozen = freeze.next.epoch(),
+                given = request.epoch,
+                "import on a frozen source refused (M3-G14)"
+            );
+            return Frame::Error(
+                format!(
+                    "ERR mrc.import: the node is a source frozen for epoch {}",
+                    freeze.next.epoch()
+                )
+                .into(),
+            );
+        }
+        if request.epoch <= self.epoch {
+            warn!(
+                epoch = self.epoch,
+                given = request.epoch,
+                "late import refused (R3)"
+            );
+            return Frame::Error(
+                format!(
+                    "ERR mrc.import: epoch {} is not above the node's epoch {}",
+                    request.epoch, self.epoch
+                )
+                .into(),
+            );
+        }
+        let stored = request.entries.len();
+        for entry in request.entries {
+            self.db.store(entry.key, entry.value);
+        }
+        debug!(epoch = request.epoch, keys = stored, "imported a chunk");
+        Frame::Integer(i64::try_from(stored).unwrap_or(i64::MAX))
     }
 
     /// What `MRC.INFO` reports.
@@ -938,5 +985,144 @@ mod tests {
         let first = chunk(&node, 0, 256);
         assert_eq!((first.entries.len(), first.next), (1, at));
         assert_eq!(first.entries[0].key, b(&short));
+    }
+
+    // --- IMPORT (step 3, R3) ---
+
+    fn import(node: &mut NodeState<u32>, epoch: i64, entries: Vec<Entry>) -> Frame {
+        node.import(ImportRequest { epoch, entries })
+    }
+
+    fn string_entry(key: &str, value: &str) -> Entry {
+        Entry {
+            key: b(key),
+            value: transfer::Value::String(b(value)),
+        }
+    }
+
+    fn list_entry(key: &str, items: &[&str]) -> Entry {
+        Entry {
+            key: b(key),
+            value: transfer::Value::List(items.iter().map(|item| b(item)).collect()),
+        }
+    }
+
+    fn lrange(key: &str) -> Command {
+        Command::Lrange {
+            key: b(key),
+            start: 0,
+            stop: -1,
+        }
+    }
+
+    #[test]
+    fn a_fresh_node_stores_an_import_and_serves_it_once_it_owns_it() {
+        let mut node = NodeState::new(C.into());
+        let (s, l) = (moving(0), moving(1));
+        let entries = vec![string_entry(&s, "v"), list_entry(&l, &["a", "b"])];
+        assert_eq!(import(&mut node, 2, entries), Frame::Integer(2));
+        assert_eq!(node.snapshot(), snapshot(None, 0, 2));
+        // Stored, but not served: the node owns nothing yet (section 4).
+        assert_eq!(run(&mut node, get(&s)), moved(0));
+        setring(&mut node, push(C, 2, NEW));
+        assert_eq!(run(&mut node, get(&s)), Frame::Bulk(b("v")));
+        assert_eq!(
+            run(&mut node, lrange(&l)),
+            Frame::Array(vec![Frame::Bulk(b("a")), Frame::Bulk(b("b"))])
+        );
+    }
+
+    #[test]
+    fn import_overwrites_whole_values_and_a_repeat_changes_nothing() {
+        let mut node = NodeState::new(C.into());
+        let (s, l) = (moving(0), moving(1));
+        import(
+            &mut node,
+            2,
+            vec![string_entry(&s, "old"), list_entry(&l, &["x", "y", "z"])],
+        );
+        // The other way round: a list over a string, a string over a list.
+        let entries = vec![list_entry(&s, &["a"]), string_entry(&l, "new")];
+        assert_eq!(import(&mut node, 2, entries.clone()), Frame::Integer(2));
+        assert_eq!(import(&mut node, 2, entries), Frame::Integer(2));
+        setring(&mut node, push(C, 2, NEW));
+        assert_eq!(
+            run(&mut node, lrange(&s)),
+            Frame::Array(vec![Frame::Bulk(b("a"))])
+        );
+        assert_eq!(run(&mut node, get(&l)), Frame::Bulk(b("new")));
+        assert_eq!(node.snapshot().keys, 2);
+    }
+
+    #[test]
+    fn a_late_import_is_refused_and_changes_nothing_r3() {
+        let mut node = NodeState::new(C.into());
+        setring(&mut node, push(C, 2, NEW));
+        let s = moving(0);
+        run(&mut node, set(&s));
+        for epoch in [1, 2] {
+            assert_eq!(
+                import(&mut node, epoch, vec![string_entry(&s, "stale")]),
+                Frame::Error(
+                    format!("ERR mrc.import: epoch {epoch} is not above the node's epoch 2").into()
+                )
+            );
+        }
+        assert_eq!(run(&mut node, get(&s)), Frame::Bulk(b("v")));
+    }
+
+    #[test]
+    fn exported_chunks_imported_on_the_target_give_the_same_data_d10() {
+        let (source, expected) = frozen_with(9);
+        let mut target = NodeState::new(C.into());
+        let mut cursor = 0;
+        loop {
+            let chunk = chunk(&source, cursor, 4);
+            let reply = import(&mut target, 2, chunk.entries.clone());
+            assert_eq!(
+                reply,
+                Frame::Integer(i64::try_from(chunk.entries.len()).unwrap())
+            );
+            if chunk.next == 0 {
+                break;
+            }
+            cursor = chunk.next;
+        }
+        setring(&mut target, push(C, 2, NEW));
+        for entry in expected {
+            let key = String::from_utf8(entry.key.to_vec()).unwrap();
+            let reply = match entry.value {
+                transfer::Value::String(value) => {
+                    assert_eq!(run(&mut target, get(&key)), Frame::Bulk(value));
+                    continue;
+                }
+                transfer::Value::List(items) => {
+                    Frame::Array(items.into_iter().map(Frame::Bulk).collect())
+                }
+            };
+            assert_eq!(run(&mut target, lrange(&key)), reply);
+        }
+    }
+
+    #[test]
+    fn a_frozen_source_refuses_any_import_m3_g14() {
+        let (m0, stay) = (moving(0), staying());
+        let mut node = source(&[&m0, &stay]);
+        node.prepare(push(A, 2, NEW));
+        for epoch in [2, 3] {
+            assert_eq!(
+                import(
+                    &mut node,
+                    epoch,
+                    vec![string_entry(&stay, "x"), string_entry(&m0, "x")]
+                ),
+                Frame::Error("ERR mrc.import: the node is a source frozen for epoch 2".into())
+            );
+        }
+        // Nothing changed: same data, same snapshot, same reply to EXPORT.
+        assert_eq!(run(&mut node, get(&stay)), Frame::Bulk(b("v")));
+        assert_eq!(node.snapshot().keys, 2);
+        let exported = chunk(&node, 0, 256);
+        assert_eq!(exported.entries, vec![string_entry(&m0, "v")]);
     }
 }

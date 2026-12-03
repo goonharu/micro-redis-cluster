@@ -39,9 +39,10 @@ async fn answer(id: u64, node: &NodeHandle, addr: &str, request: Request) -> Fra
         Request::Internal(Internal::Export(request)) => actor::export(node, request)
             .await
             .unwrap_or_else(|| actor_gone(id)),
+        Request::Internal(Internal::Import(request)) => actor::import(node, request)
+            .await
+            .unwrap_or_else(|| actor_gone(id)),
         // Coordinator commands: the session rules never let them through here.
-        // The node's own migration commands land here only until the node
-        // implements them (M3 step 11).
         Request::Internal(other) => not_handled(id, other.name()),
     }
 }
