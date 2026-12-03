@@ -62,6 +62,11 @@ impl Db {
         self.data.insert(key, value);
     }
 
+    /// Delete `key` (a source's drop, D10 step 6). Whether it existed.
+    pub fn remove(&mut self, key: &[u8]) -> bool {
+        self.data.remove(key).is_some()
+    }
+
     /// The whole value of `key`, if it exists.
     pub fn value(&self, key: &[u8]) -> Option<&Value> {
         self.data.get(key)

@@ -11,6 +11,7 @@ use mrc_common::resp::Frame;
 use mrc_common::ring::NodeId;
 use mrc_common::ring_push::RingPush;
 use mrc_common::transfer::{ExportRequest, ImportRequest};
+use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{Instrument, debug};
 
@@ -69,9 +70,24 @@ pub fn spawn(advertise: NodeId) -> NodeHandle {
     tx
 }
 
-/// The actor loop: one request at a time, in arrival order.
+/// The actor loop: one request at a time, in arrival order. While the node
+/// drops moved keys, it takes turns: one waiting request, then one short drop
+/// step, so the node keeps serving its other keys (section 4).
 async fn run(mut mailbox: mpsc::Receiver<Request>, mut node: State) {
-    while let Some(request) = mailbox.recv().await {
+    loop {
+        if node.is_dropping() {
+            match mailbox.try_recv() {
+                Ok(request) => handle(&mut node, request),
+                // Every handle gone: finish the drop all the same.
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => {}
+            }
+            deliver_all(node.drop_step());
+            tokio::task::yield_now().await;
+            continue;
+        }
+        let Some(request) = mailbox.recv().await else {
+            break;
+        };
         handle(&mut node, request);
     }
     debug!("every node handle dropped; actor stopping");
@@ -87,22 +103,24 @@ fn handle(node: &mut State, request: Request) {
                 deliver(reply, frame);
             }
         }
-        Request::SetRing { push, reply } => {
-            let (frame, released) = node.set_ring(push);
-            // Parked callers first: they can retry at once (section 4).
-            for (parked, refusal) in released {
-                deliver(parked, refusal);
-            }
-            deliver(reply, frame);
-        }
-        Request::Prepare { push, reply } => deliver(reply, node.prepare(push)),
+        // Parked callers come first in the replies: they can retry at once,
+        // before the coordinator hears anything (section 4).
+        Request::SetRing { push, reply } => deliver_all(node.set_ring(push, reply)),
+        Request::Prepare { push, reply } => deliver_all(node.prepare(push, reply)),
         Request::Export { request, reply } => deliver(reply, node.export(request)),
-        Request::Import { request, reply } => deliver(reply, node.import(request)),
+        Request::Import { request, reply } => deliver_all(node.import(request, reply)),
         Request::Info { reply } => {
             if reply.send(node.snapshot()).is_err() {
                 debug!("caller gone before its reply was sent");
             }
         }
+    }
+}
+
+/// Send every reply that is due, in order.
+fn deliver_all(replies: Vec<(oneshot::Sender<Frame>, Frame)>) {
+    for (reply, frame) in replies {
+        deliver(reply, frame);
     }
 }
 

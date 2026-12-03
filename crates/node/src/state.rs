@@ -3,8 +3,14 @@
 //! Synchronous, with no sockets or tasks, so every rule is unit-testable; the
 //! actor in `actor.rs` is a thin shell around it.
 //!
-//! A parked request is kept as its caller's `W` (the actor's reply channel;
-//! a plain number in tests). It is never applied, only answered later.
+//! A caller is kept as its `W` (the actor's reply channel; a plain number in
+//! tests) whenever its answer has to wait: a parked data command (never
+//! applied, only answered later), the SETRING that starts a drop (answered
+//! when the drop is done, R2), and coordinator commands that arrive during a
+//! drop (run when it is done, R10, M3-G3). So every method that can answer
+//! later returns the replies due now, each with its caller.
+
+use std::collections::VecDeque;
 
 use bytes::Bytes;
 use mrc_common::command::Command;
@@ -44,6 +50,41 @@ struct Freeze<W> {
     parked: Vec<W>,
 }
 
+/// A source's drop, from `MRC.SETRING E+1` until its keys are gone (section
+/// 4, state Dropping). The ring E+1 is installed already.
+#[derive(Debug)]
+struct Dropping<W> {
+    /// The freeze's snapshot: every key that moved away.
+    keys: Vec<Bytes>,
+    /// How many of `keys` are dropped so far.
+    done: usize,
+    /// The caller of the SETRING that started the drop: answered when the
+    /// drop is done (R2).
+    ack: W,
+    /// SETRING, PREPARE and IMPORT that arrived meanwhile, in arrival order:
+    /// run when the drop is done (R10, M3-G3).
+    waiting: VecDeque<(Deferred, W)>,
+}
+
+/// A coordinator command that waits for a drop to finish.
+#[derive(Debug)]
+enum Deferred {
+    SetRing(RingPush),
+    Prepare(RingPush),
+    Import(ImportRequest),
+}
+
+impl Deferred {
+    /// For logs: never the keys or values (D6b).
+    fn name(&self) -> &'static str {
+        match self {
+            Self::SetRing(_) => "mrc.setring",
+            Self::Prepare(_) => "mrc.prepare",
+            Self::Import(_) => "mrc.import",
+        }
+    }
+}
+
 /// The node's data and its view of the ring.
 #[derive(Debug)]
 pub struct NodeState<W> {
@@ -58,6 +99,8 @@ pub struct NodeState<W> {
     ring: Ring,
     /// `Some` while the node is a frozen source.
     freeze: Option<Freeze<W>>,
+    /// `Some` while the node is a source dropping its moved keys.
+    dropping: Option<Dropping<W>>,
 }
 
 impl<W> NodeState<W> {
@@ -70,6 +113,7 @@ impl<W> NodeState<W> {
             epoch: 0,
             ring: Ring::new(Vec::<NodeId>::new(), 1),
             freeze: None,
+            dropping: None,
         }
     }
 
@@ -122,18 +166,94 @@ impl<W> NodeState<W> {
             .find(|key| !migration::owns(&self.ring, id, key))
     }
 
-    /// `MRC.SETRING` (D8): install the ring if its epoch is newer than the
-    /// node's; an equal or older one changes nothing. Either way the reply is
-    /// the node's epoch afterwards. The first one fixes the node's ID; a later
-    /// one naming another ID is refused and changes nothing.
+    /// `MRC.SETRING` from `caller` (D8): install the ring if its epoch is
+    /// newer than the node's; an equal or older one changes nothing. Either
+    /// way the reply is the node's epoch afterwards. The first one fixes the
+    /// node's ID; a later one naming another ID is refused and changes
+    /// nothing.
     ///
     /// On a frozen source, only the ring PREPARE gave can be installed
     /// (M3-G4). Installing it ends the freeze: every parked caller is
-    /// returned, to be answered `-MRCMOVED <E+1>` before the reply (MIGRATION.md
-    /// section 4).
-    pub fn set_ring(&mut self, push: RingPush) -> (Frame, Vec<(W, Frame)>) {
+    /// answered `-MRCMOVED <E+1>` at once, and the node starts dropping the
+    /// moved keys; `caller` is answered only when the drop is done (R2).
+    /// During a drop, it waits for the drop to finish (R10, M3-G3).
+    ///
+    /// Returns the replies due now, parked callers first.
+    pub fn set_ring(&mut self, push: RingPush, caller: W) -> Vec<(W, Frame)> {
+        self.coordinate(Deferred::SetRing(push), caller)
+    }
+
+    /// `MRC.PREPARE` from `caller`; see [`Self::prepare_now`]. During a drop,
+    /// it waits for the drop to finish (M3-G3).
+    pub fn prepare(&mut self, push: RingPush, caller: W) -> Vec<(W, Frame)> {
+        self.coordinate(Deferred::Prepare(push), caller)
+    }
+
+    /// `MRC.IMPORT` from `caller`; see [`Self::import_now`]. During a drop,
+    /// it waits for the drop to finish (M3-G3).
+    pub fn import(&mut self, request: ImportRequest, caller: W) -> Vec<(W, Frame)> {
+        self.coordinate(Deferred::Import(request), caller)
+    }
+
+    /// Whether the node is dropping moved keys: the actor then calls
+    /// [`Self::drop_step`] between requests.
+    pub fn is_dropping(&self) -> bool {
+        self.dropping.is_some()
+    }
+
+    /// Drop the next few moved keys: one short actor step (section 4). When
+    /// the last is gone, the drop is over: the SETRING that started it is
+    /// answered, then whatever waited runs, in arrival order. Returns the
+    /// replies due now.
+    pub fn drop_step(&mut self) -> Vec<(W, Frame)> {
+        let Some(dropping) = &mut self.dropping else {
+            return Vec::new();
+        };
+        let end = dropping
+            .keys
+            .len()
+            .min(dropping.done.saturating_add(transfer::CHUNK_KEYS));
+        for key in &dropping.keys[dropping.done..end] {
+            self.db.remove(key);
+        }
+        dropping.done = end;
+        if end < dropping.keys.len() {
+            return Vec::new();
+        }
+        let Some(finished) = self.dropping.take() else {
+            return Vec::new();
+        };
+        info!(
+            epoch = self.epoch,
+            keys = finished.keys.len(),
+            waiting = finished.waiting.len(),
+            "drop finished"
+        );
+        let mut replies = vec![(finished.ack, Frame::Integer(self.epoch))];
+        for (command, caller) in finished.waiting {
+            replies.extend(self.coordinate(command, caller));
+        }
+        replies
+    }
+
+    /// Run a coordinator command now, or keep it until the drop is done.
+    fn coordinate(&mut self, command: Deferred, caller: W) -> Vec<(W, Frame)> {
+        if let Some(dropping) = &mut self.dropping {
+            debug!(command = command.name(), "waiting for the drop to finish");
+            dropping.waiting.push_back((command, caller));
+            return Vec::new();
+        }
+        match command {
+            Deferred::SetRing(push) => self.install(push, caller),
+            Deferred::Prepare(push) => vec![(caller, self.prepare_now(push))],
+            Deferred::Import(request) => vec![(caller, self.import_now(request))],
+        }
+    }
+
+    /// The rules of [`Self::set_ring`], outside a drop.
+    fn install(&mut self, push: RingPush, caller: W) -> Vec<(W, Frame)> {
         if let Err(refusal) = self.check_id(push.id()) {
-            return (refusal, Vec::new());
+            return vec![(caller, refusal)];
         }
         let info = push.ring();
         if info.epoch() > self.epoch
@@ -150,9 +270,9 @@ impl<W> NodeState<W> {
                 freeze.next.epoch(),
                 info.epoch()
             );
-            return (Frame::Error(text.into()), Vec::new());
+            return vec![(caller, Frame::Error(text.into()))];
         }
-        let mut released = Vec::new();
+        let mut replies = Vec::new();
         if info.epoch() > self.epoch {
             if self.id.is_none() {
                 if **push.id() != *self.advertise {
@@ -178,14 +298,30 @@ impl<W> NodeState<W> {
                     parked = freeze.parked.len(),
                     "freeze ended"
                 );
-                released = freeze
-                    .parked
-                    .into_iter()
-                    .map(|caller| (caller, refusal::moved(self.epoch)))
-                    .collect();
+                replies.extend(
+                    freeze
+                        .parked
+                        .into_iter()
+                        .map(|parked| (parked, refusal::moved(self.epoch))),
+                );
+                if !freeze.snapshot.is_empty() {
+                    info!(
+                        epoch = self.epoch,
+                        keys = freeze.snapshot.len(),
+                        "dropping the moved keys"
+                    );
+                    self.dropping = Some(Dropping {
+                        keys: freeze.snapshot,
+                        done: 0,
+                        ack: caller,
+                        waiting: VecDeque::new(),
+                    });
+                    return replies;
+                }
             }
         }
-        (Frame::Integer(self.epoch), released)
+        replies.push((caller, Frame::Integer(self.epoch)));
+        replies
     }
 
     /// `MRC.PREPARE E+1` (step 1, sources only): freeze every key with
@@ -195,7 +331,7 @@ impl<W> NodeState<W> {
     /// Guards: only while the node's epoch is below E+1 (R3); the same ring
     /// again while frozen changes nothing and gets the same reply; any other
     /// while frozen is an error (one change at a time).
-    pub fn prepare(&mut self, push: RingPush) -> Frame {
+    fn prepare_now(&mut self, push: RingPush) -> Frame {
         if let Err(refusal) = self.check_id(push.id()) {
             return refusal;
         }
@@ -358,7 +494,7 @@ impl<W> NodeState<W> {
     /// fresh node (epoch 0) accepts it: that is an added node. Never on a
     /// frozen source (M3-G14): a source is never a target in the same change,
     /// so that would be a coordinator bug, shown as stuck.
-    pub fn import(&mut self, request: ImportRequest) -> Frame {
+    fn import_now(&mut self, request: ImportRequest) -> Frame {
         if let Some(freeze) = &self.freeze {
             warn!(
                 frozen = freeze.next.epoch(),
@@ -438,11 +574,21 @@ mod tests {
         NodeState::new(A.into())
     }
 
-    /// Install a ring on a node that is not frozen.
-    fn setring(node: &mut NodeState<u32>, push: RingPush) -> Frame {
-        let (reply, released) = node.set_ring(push);
-        assert!(released.is_empty());
+    /// A coordinator command's only reply, due at once, to caller 0.
+    fn only(replies: Vec<(u32, Frame)>) -> Frame {
+        let [(0, reply)] = <[_; 1]>::try_from(replies).expect("exactly one reply") else {
+            panic!("a reply to another caller");
+        };
         reply
+    }
+
+    /// Install a ring on a node with nothing parked and nothing to drop.
+    fn setring(node: &mut NodeState<u32>, push: RingPush) -> Frame {
+        only(node.set_ring(push, 0))
+    }
+
+    fn prep(node: &mut NodeState<u32>, push: RingPush) -> Frame {
+        only(node.prepare(push, 0))
     }
 
     /// Run a command that is answered at once.
@@ -679,7 +825,7 @@ mod tests {
     fn prepare_snapshots_the_moving_keys_present_r1() {
         let (m0, m1, stay) = (moving(0), moving(1), staying());
         let mut node = source(&[&m0, &m1, &stay]);
-        assert_eq!(node.prepare(push(A, 2, NEW)), Frame::Integer(2));
+        assert_eq!(prep(&mut node, push(A, 2, NEW)), Frame::Integer(2));
         let freeze = node.freeze.as_ref().unwrap();
         let mut frozen = freeze.snapshot.clone();
         frozen.sort();
@@ -694,7 +840,7 @@ mod tests {
     fn a_frozen_source_parks_moving_keys_and_serves_the_rest_r6() {
         let (m0, stay) = (moving(0), staying());
         let mut node = source(&[&m0, &stay]);
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         // Moving: parked, even a read, and even a key created after PREPARE (R1).
         assert_eq!(node.execute(get(&m0), 1), None);
         assert_eq!(node.execute(rpush(&moving(1), "x"), 2), None);
@@ -717,20 +863,20 @@ mod tests {
     fn a_repeated_prepare_changes_nothing_and_gets_the_same_reply() {
         let m0 = moving(0);
         let mut node = source(&[&m0]);
-        assert_eq!(node.prepare(push(A, 2, NEW)), Frame::Integer(1));
+        assert_eq!(prep(&mut node, push(A, 2, NEW)), Frame::Integer(1));
         assert_eq!(node.execute(get(&m0), 7), None);
         // Even if a key was created meanwhile elsewhere, the snapshot stays.
         run(&mut node, set(&staying()));
-        assert_eq!(node.prepare(push(A, 2, NEW)), Frame::Integer(1));
+        assert_eq!(prep(&mut node, push(A, 2, NEW)), Frame::Integer(1));
         assert_eq!(node.freeze.as_ref().unwrap().parked, vec![7]);
     }
 
     #[test]
     fn a_prepare_for_another_ring_while_frozen_is_an_error() {
         let mut node = source(&[&moving(0)]);
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         for other in [push(A, 3, NEW), push(A, 2, &[A, C])] {
-            let reply = node.prepare(other);
+            let reply = prep(&mut node, other);
             assert!(
                 matches!(&reply, Frame::Error(text) if text.starts_with(b"ERR mrc.prepare: frozen for epoch 2")),
                 "{reply:?}"
@@ -749,7 +895,7 @@ mod tests {
         setring(&mut node, push(A, 2, NEW));
         for epoch in [1, 2] {
             assert_eq!(
-                node.prepare(push(A, epoch, NEW)),
+                prep(&mut node, push(A, epoch, NEW)),
                 prepare_err(&format!("epoch {epoch} is not above the node's epoch 2"))
             );
         }
@@ -760,12 +906,12 @@ mod tests {
     fn prepare_needs_a_ring_and_the_nodes_own_id() {
         let mut node = state();
         assert_eq!(
-            node.prepare(push(A, 2, NEW)),
+            prep(&mut node, push(A, 2, NEW)),
             prepare_err("the node has no ring yet")
         );
         let mut node = source(&[]);
         assert_eq!(
-            node.prepare(push(B, 2, NEW)),
+            prep(&mut node, push(B, 2, NEW)),
             Frame::Error(format!("ERR mrc id is {A}, not {B}").into())
         );
         assert!(node.freeze.is_none());
@@ -775,13 +921,16 @@ mod tests {
     fn setring_with_the_prepared_ring_releases_the_parked_callers() {
         let (m0, stay) = (moving(0), staying());
         let mut node = source(&[&m0, &stay]);
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         node.execute(rpush(&m0, "x"), 1);
         node.execute(get(&m0), 2);
-        let (reply, released) = node.set_ring(push(A, 2, NEW));
-        assert_eq!(reply, Frame::Integer(2));
-        assert_eq!(released, vec![(1, moved(2)), (2, moved(2))]);
+        // Parked callers at once; the ack (caller 9) once the drop is done.
+        assert_eq!(
+            node.set_ring(push(A, 2, NEW), 9),
+            vec![(1, moved(2)), (2, moved(2))]
+        );
         assert!(node.freeze.is_none());
+        assert_eq!(node.drop_step(), vec![(9, Frame::Integer(2))]);
         // The moving key is C's now; the rest is served as usual.
         assert_eq!(run(&mut node, get(&m0)), moved(2));
         assert_eq!(run(&mut node, get(&stay)), Frame::Bulk(b("v")));
@@ -793,15 +942,14 @@ mod tests {
     fn a_frozen_source_refuses_any_other_newer_ring_m3_g4() {
         let m0 = moving(0);
         let mut node = source(&[&m0]);
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         node.execute(get(&m0), 1);
         for other in [push(A, 3, NEW), push(A, 2, &[A, C])] {
-            let (reply, released) = node.set_ring(other);
+            let reply = only(node.set_ring(other, 0));
             assert!(
                 matches!(&reply, Frame::Error(text) if text.starts_with(b"ERR mrc frozen for epoch 2")),
                 "{reply:?}"
             );
-            assert!(released.is_empty());
         }
         // Equal or older: the usual no-change reply; still frozen.
         assert_eq!(setring(&mut node, push(A, 1, OLD)), Frame::Integer(1));
@@ -847,7 +995,7 @@ mod tests {
                 value,
             });
         }
-        let reply = node.prepare(push(A, 2, NEW));
+        let reply = prep(&mut node, push(A, 2, NEW));
         assert_eq!(reply, Frame::Integer(i64::try_from(n).unwrap()));
         (node, expected)
     }
@@ -901,11 +1049,14 @@ mod tests {
     fn export_needs_the_freeze_for_its_epoch() {
         let mut node = source(&[&moving(0)]);
         assert_eq!(export(&node, 2, 0, 1), export_err("not frozen for epoch 2"));
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         assert_eq!(export(&node, 3, 0, 1), export_err("not frozen for epoch 3"));
         assert_eq!(chunk(&node, 0, 1).entries.len(), 1);
         // Released: the freeze is over.
-        let _ = node.set_ring(push(A, 2, NEW));
+        node.set_ring(push(A, 2, NEW), 0);
+        while node.is_dropping() {
+            node.drop_step();
+        }
         assert_eq!(export(&node, 2, 0, 1), export_err("not frozen for epoch 2"));
     }
 
@@ -943,7 +1094,7 @@ mod tests {
             };
             run(&mut node, set);
         }
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         let (mut cursor, mut sizes) = (0, Vec::new());
         loop {
             let chunk = chunk(&node, cursor, 256);
@@ -968,7 +1119,7 @@ mod tests {
         };
         run(&mut node, push_all);
         run(&mut node, set(&short));
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         // Put the long list second, whatever the map's order was.
         let freeze = node.freeze.as_mut().unwrap();
         freeze.snapshot.sort_by_key(|key| *key == b(&long));
@@ -990,7 +1141,7 @@ mod tests {
     // --- IMPORT (step 3, R3) ---
 
     fn import(node: &mut NodeState<u32>, epoch: i64, entries: Vec<Entry>) -> Frame {
-        node.import(ImportRequest { epoch, entries })
+        only(node.import(ImportRequest { epoch, entries }, 0))
     }
 
     fn string_entry(key: &str, value: &str) -> Entry {
@@ -1108,7 +1259,7 @@ mod tests {
     fn a_frozen_source_refuses_any_import_m3_g14() {
         let (m0, stay) = (moving(0), staying());
         let mut node = source(&[&m0, &stay]);
-        node.prepare(push(A, 2, NEW));
+        prep(&mut node, push(A, 2, NEW));
         for epoch in [2, 3] {
             assert_eq!(
                 import(
@@ -1124,5 +1275,142 @@ mod tests {
         assert_eq!(node.snapshot().keys, 2);
         let exported = chunk(&node, 0, 256);
         assert_eq!(exported.entries, vec![string_entry(&m0, "v")]);
+    }
+
+    // --- The drop (step 6: R2, R10, M3-G3) ---
+
+    /// The first `n` keys A gives to C, in one pass.
+    fn moving_keys(n: usize) -> Vec<String> {
+        let (old, new) = (
+            Ring::new(OLD.iter().copied(), 100),
+            Ring::new(NEW.iter().copied(), 100),
+        );
+        (0..)
+            .map(|i| format!("m{i}"))
+            .filter(|key| migration::is_frozen(&old, &new, A, key.as_bytes()))
+            .take(n)
+            .collect()
+    }
+
+    /// Node A frozen for NEW, holding `n` moving keys and one staying key;
+    /// then SETRING NEW from caller 9 starts the drop.
+    fn dropping(n: usize) -> (NodeState<u32>, Vec<String>) {
+        let keys = moving_keys(n);
+        let mut node = source(&[&staying()]);
+        for key in &keys {
+            run(&mut node, set(key));
+        }
+        prep(&mut node, push(A, 2, NEW));
+        assert_eq!(node.set_ring(push(A, 2, NEW), 9), vec![]);
+        assert!(node.is_dropping());
+        (node, keys)
+    }
+
+    #[test]
+    fn the_drop_goes_in_short_steps_and_the_ack_waits_for_its_end_r2() {
+        let n = transfer::CHUNK_KEYS * 2 + 10;
+        let (mut node, _) = dropping(n);
+        assert_eq!(node.snapshot().keys, n + 1);
+        assert_eq!(node.drop_step(), vec![]);
+        assert_eq!(node.snapshot().keys, n + 1 - transfer::CHUNK_KEYS);
+        assert_eq!(node.drop_step(), vec![]);
+        assert_eq!(node.drop_step(), vec![(9, Frame::Integer(2))]);
+        assert!(!node.is_dropping());
+        // Only the staying key is left.
+        assert_eq!(node.snapshot(), snapshot(Some(A), 2, 1));
+        assert_eq!(node.drop_step(), vec![]);
+    }
+
+    #[test]
+    fn data_commands_are_served_or_refused_during_the_drop() {
+        let (mut node, keys) = dropping(transfer::CHUNK_KEYS * 2);
+        node.drop_step();
+        // A moved key, dropped yet or not: refused at E+1 (section 4).
+        for key in [&keys[0], &keys[keys.len() - 1]] {
+            assert_eq!(run(&mut node, get(key)), moved(2));
+            assert_eq!(run(&mut node, set(key)), moved(2));
+        }
+        assert_eq!(run(&mut node, get(&staying())), Frame::Bulk(b("v")));
+        assert_eq!(run(&mut node, set(&staying())), Frame::Simple("OK".into()));
+    }
+
+    #[test]
+    fn a_repeated_setring_during_the_drop_is_answered_after_it_r10() {
+        let (mut node, _) = dropping(transfer::CHUNK_KEYS + 1);
+        assert_eq!(node.set_ring(push(A, 2, NEW), 10), vec![]);
+        assert_eq!(node.set_ring(push(A, 1, OLD), 11), vec![]);
+        assert_eq!(node.drop_step(), vec![]);
+        assert_eq!(
+            node.drop_step(),
+            vec![
+                (9, Frame::Integer(2)),
+                (10, Frame::Integer(2)),
+                (11, Frame::Integer(2))
+            ]
+        );
+        assert_eq!(node.snapshot().keys, 1);
+    }
+
+    #[test]
+    fn an_import_during_the_drop_runs_after_it_and_survives_m3_g3() {
+        // H2: the next change moves a key back while it is still being
+        // dropped. The import must not be deleted by the old drop.
+        let (mut node, keys) = dropping(transfer::CHUNK_KEYS + 1);
+        let back = &keys[keys.len() - 1];
+        let request = ImportRequest {
+            epoch: 3,
+            entries: vec![string_entry(back, "new")],
+        };
+        assert_eq!(node.import(request, 10), vec![]);
+        node.drop_step();
+        assert_eq!(
+            node.drop_step(),
+            vec![(9, Frame::Integer(2)), (10, Frame::Integer(1))]
+        );
+        // It owns the key back at epoch 3: the imported value is there.
+        setring(&mut node, push(A, 3, OLD));
+        assert_eq!(run(&mut node, get(back)), Frame::Bulk(b("new")));
+        assert_eq!(node.snapshot().keys, 2);
+    }
+
+    #[test]
+    fn a_prepare_during_the_drop_runs_after_it_m3_g3() {
+        let (mut node, _) = dropping(1);
+        // The next change: C leaves again, A gains keys; a PREPARE to A for
+        // a ring where A loses nothing still freezes (an empty snapshot).
+        assert_eq!(node.prepare(push(A, 3, &[A, C]), 10), vec![]);
+        let replies = node.drop_step();
+        assert_eq!(replies[0], (9, Frame::Integer(2)));
+        assert_eq!(replies[1].0, 10);
+        assert!(matches!(replies[1].1, Frame::Integer(_)));
+        assert!(node.freeze.is_some());
+    }
+
+    #[test]
+    fn a_waiting_command_with_the_wrong_id_is_refused_after_the_drop() {
+        let (mut node, _) = dropping(1);
+        assert_eq!(node.set_ring(push(B, 3, NEW), 10), vec![]);
+        assert_eq!(
+            node.drop_step(),
+            vec![
+                (9, Frame::Integer(2)),
+                (
+                    10,
+                    Frame::Error(format!("ERR mrc id is {A}, not {B}").into())
+                )
+            ]
+        );
+    }
+
+    #[test]
+    fn with_nothing_to_drop_the_release_is_acked_at_once() {
+        let mut node = source(&[&staying()]);
+        prep(&mut node, push(A, 2, NEW));
+        node.execute(get(&moving(0)), 1);
+        assert_eq!(
+            node.set_ring(push(A, 2, NEW), 9),
+            vec![(1, moved(2)), (9, Frame::Integer(2))]
+        );
+        assert!(!node.is_dropping());
     }
 }

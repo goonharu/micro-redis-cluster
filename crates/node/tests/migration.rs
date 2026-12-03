@@ -205,3 +205,72 @@ async fn import_stores_keys_a_target_serves_after_its_setring() {
     .await;
     c.cmd(&["GET", "s"], "$1\r\nv\r\n").await;
 }
+
+#[tokio::test]
+async fn the_release_is_acked_only_once_every_moved_key_is_gone_r2() {
+    let addr = start_bare().await;
+    let a = addr.to_string();
+    let (old, new) = (
+        Ring::new([a.as_str(), B], 100),
+        Ring::new([a.as_str(), B, C], 100),
+    );
+    let mut members = vec![a.clone(), B.to_owned()];
+    members.sort();
+    let mut setring = vec![
+        "MRC.SETRING".to_owned(),
+        a.clone(),
+        "1".into(),
+        "100".into(),
+    ];
+    setring.extend(members.iter().cloned());
+    members.push(C.to_owned());
+    members.sort();
+    let mut prepare = vec![
+        "MRC.PREPARE".to_owned(),
+        a.clone(),
+        "2".into(),
+        "100".into(),
+    ];
+    prepare.extend(members.iter().cloned());
+    let mut release = vec![
+        "MRC.SETRING".to_owned(),
+        a.clone(),
+        "2".into(),
+        "100".into(),
+    ];
+    release.extend(members);
+
+    let mut c = Client::connect(addr).await;
+    c.cmd(&strs(&setring), ":1\r\n").await;
+    // Enough moving keys for several drop steps, whatever port A got.
+    let (mut moving, mut staying) = (0, 0);
+    for i in 0.. {
+        if moving == 600 {
+            break;
+        }
+        let key = format!("k{i}");
+        if !migration::owns(&old, &a, key.as_bytes()) {
+            continue;
+        }
+        c.cmd(&["SET", &key, "v"], OK).await;
+        if migration::is_frozen(&old, &new, &a, key.as_bytes()) {
+            moving += 1;
+        } else {
+            staying += 1;
+        }
+    }
+    c.cmd(&strs(&prepare), &format!(":{moving}\r\n")).await;
+    c.cmd(&strs(&release), ":2\r\n").await;
+    // Acked: the drop is complete, not merely started.
+    let mut other = Client::connect(addr).await;
+    let text = mrc_common::client::Client::connect(addr)
+        .await
+        .unwrap()
+        .command(vec!["MRC.INFO"])
+        .await
+        .unwrap();
+    let keys = mrc_common::info::NodeInfo::from_frame(&text).unwrap().keys;
+    assert_eq!(keys, staying);
+    // A repeat is acked the same, with nothing left to drop.
+    other.cmd(&strs(&release), ":2\r\n").await;
+}
