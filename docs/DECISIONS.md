@@ -3,8 +3,8 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 11 / 13 decided
-- Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) next, blocks M2/M3
+- Decisions: 12 / 13 decided
+- Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) done, M2/M3 unblocked; D13 needed by M5
 - Last updated: 2026-12-03
 
 Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
@@ -23,7 +23,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ✅     | M3        |
 | D10 | Migration strategy                                     | 3 The heart     | ✅     | M3        |
 | D11 | Router retry + catch-up rules                          | 3 The heart     | ✅     | M3        |
-| D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | ⚪     | M3        |
+| D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | ✅     | M3        |
 | D13 | Experiments + benchmark tooling                        | 4 Proof         | ⚪     | M5        |
 
 Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
@@ -43,7 +43,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q1: Demo date / deadline?
 - Q2: ✅ resolved 2026-12-02: https://github.com/cs-muic/goms-2026-t1-tools, cloned at `../goms-2026-t1-tools` (READ-ONLY).
 - Q3: Demo-day helper?
-- Q4 (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
+- Q4 (✅ resolved by D12b) (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
 - Q5 (-> M2): Where does the written migration plan live? Proposal: docs/MIGRATION.md (builder writes it), README summarizes and links.
 - Q6: ✅ resolved by D5d (`run/<role>-<port>.pid`).
 - Q7 (✅ resolved by D11) (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
@@ -284,6 +284,22 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - Requests never time out on the node side (Q7); the 1s slow-reply warning stays.
   - Log each retry and catch-up at debug (D6b); warn when a single command has been retrying for over 1s.
   - Tests (D7c proxy): a refusal followed by a successful retry is applied exactly once; a push that hits a frozen key is retried at the target exactly once; a paused router resumed after a full migration catches up with no client-visible error; a stopped removed node's pooled connection leads to a safe retry.
+
+## D12: Coordinator state machine and cluster-ctl semantics
+- **Status:** decided (2026-12-03)
+- **D12a States** (follow D10's steps): `Idle -> Validating -> Preparing (1) -> Copying (2-3) -> InstallingTargets (4) -> Publishing (5) -> ReleasingSources (6) -> InstallingOthers (7) -> Idle`. The new epoch E+1 is chosen when a change starts, but routers only see it at Publishing (D10e). All state is in memory (the coordinator doesn't crash, S11). The change runs as its own task; `MRC.RING`, `MRC.STATUS` and `MRC.INFO` keep being answered throughout (`MRC.RING` returns E until step 5).
+- **D12b A second change while one runs is rejected at once** with `ERR change in progress: <op> <addr>`; cluster-ctl prints it and exits 1. Exit codes: 0 finished, 1 rejected or failed, 2 usage error. Rejected: queueing (more to manage and show, no checker benefit). Resolves Q4.
+- **D12c Blocking:** `MRC.ADDNODE <addr>` / `MRC.REMOVENODE <addr>` on the coordinator reply only when the change has finished (`+OK`) or was refused (an error). cluster-ctl has no timeout (mrc-check's `--ctl-timeout` is the outer bound). If cluster-ctl's connection drops, the coordinator still finishes the change. Rejected: start-then-poll.
+- **D12d Validating (nothing is touched yet; any failure = clear error, exit 1, no change):**
+  - add-node: a valid `host:port`, not already a member; the node answers PING and reports 0 keys (`MRC.INFO`), i.e. "running and empty" as the spec requires.
+  - remove-node: the node is a member and not the last one (its data would have nowhere to go); every member answers PING.
+- **D12e Once step 1 has run, the change is always FINISHED, never rolled back.** Every step is idempotent (PREPARE for the same epoch, EXPORT, IMPORT overwrites, SETRING with a newer epoch), so a failed step is retried with backoff (e.g. 50ms doubling to 1s) until it succeeds, logging a warning and showing the stuck step in `status`. Rejected: abort and roll back (a second, riskier protocol). README sentence: "Before step 1 a change can be refused; after step 1 it can only be finished."
+- **D12f Progress in `status`** (fills D6c's placeholder): operation and node, current phase, sources and targets, keys copied / keys frozen, elapsed time; e.g. `add-node 127.0.0.1:7101 · Copying · 37/41 keys · 0.12s`. `--json` carries the same fields. Also show the last change's result (finished / refused + reason).
+- **D12g Empty ring:** unchanged from G14: the coordinator refuses to start without a `--node`, and D12d refuses to remove the last node, so the ring is never empty.
+- **Builder notes:**
+  - The coordinator talks to nodes through the D1.1 client; one connection per node per change is enough (requests within a change are sequential per node).
+  - The removed node gets its step-6 `SETRING E+1` (it is a source) and is then forgotten; mrc-check's `--stop-node` stops it afterwards.
+  - Tests: every phase transition; a second change rejected while one runs; each validation failure leaves the ring and every node untouched; a step that fails transiently (proxy hold) is retried and the change completes; cluster-ctl disconnecting mid-change does not stop it.
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
