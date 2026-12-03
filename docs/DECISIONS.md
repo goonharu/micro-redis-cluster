@@ -341,6 +341,8 @@ The builder's M2 review found holes in the architect chat's D8-D12. Ruled by Goo
 - **M3-G10:** during a change, `status` lists the published ring's members plus the node being changed.
 - **M3-G11 (revises M1-G19):** a node's `ERR max number of clients reached` is RETRIED within the 20s budget: the node rejects the connection without reading, so nothing was applied (same logic as a failed connect, Q9).
 - **M3-G12:** test-only tools in `crates/testkit`: per-connection holds chosen by the first command on the connection, `cut()` (close the caller's side, deliver held bytes later as a late copy), and a scripted fake coordinator. No production hooks (D7c).
+- **M3-G13 (Part A/B notes from the build):** a malformed `MRCMOVED` is never retried: the router gives the client the G11 error and logs at error level (a node bug might have applied the command first). "The same ring" for PREPARE repeats and the frozen SETRING compares the WHOLE ring (epoch, vnodes, members), not just the epoch.
+- **M3-G14:** a node frozen for a change refuses `MRC.IMPORT` with an error reply (shows as stuck). A source is never a target in the same change (`Split`), so this can only be a coordinator bug; refusing beats silently storing keys the node doesn't own.
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
