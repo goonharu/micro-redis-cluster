@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 10 / 13 decided
+- Decisions: 11 / 13 decided
 - Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) next, blocks M2/M3
 - Last updated: 2026-12-03
 
@@ -22,7 +22,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ✅     | M3        |
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ✅     | M3        |
 | D10 | Migration strategy                                     | 3 The heart     | ✅     | M3        |
-| D11 | Router retry + catch-up rules                          | 3 The heart     | ⚪     | M3        |
+| D11 | Router retry + catch-up rules                          | 3 The heart     | ✅     | M3        |
 | D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | ⚪     | M3        |
 | D13 | Experiments + benchmark tooling                        | 4 Proof         | ⚪     | M5        |
 
@@ -46,14 +46,14 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q4 (-> D12): If cluster-ctl rejects a membership change because one is already running, what exit code and message?
 - Q5 (-> M2): Where does the written migration plan live? Proposal: docs/MIGRATION.md (builder writes it), README summarizes and links.
 - Q6: ✅ resolved by D5d (`run/<role>-<port>.pid`).
-- Q7 (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
+- Q7 (✅ resolved by D11) (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
   can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
   timeout or reconnect, and pushes can't have a client-facing timeout. Decide the exact rule in D11.
 - Q8 (✅ resolved by D8a) (-> D8/D9, from M1-G9): a node's ID for ownership checks must equal the exact string given to `add-node` (D4). D8 should have the coordinator tell each node its ID; the node warns if it differs from `--advertise`.
-- Q9 (-> D11, from M1 step 15): if CONNECTING to a node fails, the command was certainly never sent, so retrying is safe even for pushes. Builder's option A chosen: decide the exact rule in D11; until then M1 behaves as G11 (error, no retry).
+- Q9 (✅ resolved by D11) (-> D11, from M1 step 15): if CONNECTING to a node fails, the command was certainly never sent, so retrying is safe even for pushes. Builder's option A chosen: decide the exact rule in D11; until then M1 behaves as G11 (error, no retry).
 - Q10 (✅ resolved by D8b) (-> D8/D11, from the M1 review): the router holds a fixed `Arc<Router>` {epoch, ring, pools}. In M3 the ring changes while requests are in flight: the router must swap {epoch, ring, pools} as ONE unit, let in-flight requests finish on the view they started with, and retire the pools of removed nodes.
-- Q11 (✅ format resolved by D9b; router handling -> D11) (from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
-- Q12 (-> D11, from D10): after `remove-node`, a router may still reach the removed node and get connection refused or a dropped connection. A node that is no longer a member of the latest ring cannot have applied anything (it refused or parked everything after its final install, and parked requests were answered before it was stopped), so any failure from a non-member is a SAFE retry.
+- Q11 (✅ format resolved by D9b, handling by D11) (from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
+- Q12 (✅ resolved by D11) (-> D11, from D10): after `remove-node`, a router may still reach the removed node and get connection refused or a dropped connection. A node that is no longer a member of the latest ring cannot have applied anything (it refused or parked everything after its final install, and parked requests were answered before it was stopped), so any failure from a non-member is a SAFE retry.
 
 ## Spec facts (from SPEC.md, not up for decision)
 - S1: Only database 0. SELECT 0 succeeds; any other index is an error.
@@ -258,6 +258,32 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - A frozen key's parked requests live in the actor's state (a queue per node is enough); they are never applied, only answered at step 6.
   - Lists are copied as whole values (the full element list), strings as whole values.
   - Each node is, in one change, either a source, a target, or unaffected, never both a source and a target (consistent hashing: add-node only moves keys TO the new node; remove-node only FROM the removed one).
+
+## D11: Router retry and catch-up rules
+- **Status:** decided (2026-12-03)
+- **Goal:** a client never sees an internal hiccup, and a push is never applied twice (S15).
+- **D11a What an outcome means (follows from D9c, D10, Q9, Q12):**
+  | Router saw | Applied? | Retry allowed? |
+  |---|---|---|
+  | `-MRCMOVED <epoch>` (refused or parked) | No (D9c) | Yes, every command |
+  | Connect failed | No, never sent (Q9) | Yes, every command |
+  | Any failure from a node that is NOT a member of the latest ring | No (Q12) | Yes, every command |
+  | Connection broke after sending, to a node that is still a member | Unknown | Reads and SET: yes. Pushes: no (D11e) |
+  | Any other reply (including WRONGTYPE and other errors) | Yes | No: pass it to the client |
+  A refusal is NEVER passed to the client (Q11).
+- **D11b Catch-up after a refusal:**
+  - Node's epoch NEWER than the router's: fetch the ring (single-flight, D8b), then retry on the new owner.
+  - Node's epoch EQUAL to or OLDER than the router's: the node hasn't caught up yet (rare; D10e's ordering prevents it in normal flows). Retry the same view after a backoff. Equal epoch and still refused means a bug: log it at error level, keep retrying within the budget.
+  - On ANY connection failure: fetch the ring first, to learn whether the node is still a member (Q12), then apply D11a.
+  - Backoff only when nothing changed: 5ms, doubling, capped at 100ms. When the epoch moved, retry at once.
+- **D11c Retry budget:** a total deadline of 20s per client command (time spent between attempts and in catch-up), then the G11 error. Always ends before mrc-check's 30s op timeout (S16), and a refused push can safely give up (nothing was applied). A PARKED request (D10b) is a single request still waiting, not a retry; it has no timeout (Q7). Rejected: retrying forever (a bug becomes an indeterminate timeout) and a fixed number of tries (a slow but healthy migration could run out).
+- **D11d EXISTS refused part-way:** redo the WHOLE EXISTS under the new view (read-only, so harmless). Rejected: re-asking only the refused groups (mixes answers from two views in one sum).
+- **D11e A push whose outcome is unknown:** do not retry; the client gets the G11 error. Never duplicates (S15). Under the failure model (nothing crashes, the network delivers) this case should not occur: the clean cases are covered by Q9 and Q12. Rejected: retrying anyway (risks the duplicate S15 fails on) and request IDs with node-side deduplication (heavy machinery for a case the failure model rules out).
+- **Builder notes:**
+  - The pool (M1 Q2) must report WHICH kind of failure happened: connect failed (never sent) vs failed after sending. Keep this distinction in the error type.
+  - Requests never time out on the node side (Q7); the 1s slow-reply warning stays.
+  - Log each retry and catch-up at debug (D6b); warn when a single command has been retrying for over 1s.
+  - Tests (D7c proxy): a refusal followed by a successful retry is applied exactly once; a push that hits a frozen key is retried at the target exactly once; a paused router resumed after a full migration catches up with no client-visible error; a stopped removed node's pooled connection leads to a safe retry.
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
