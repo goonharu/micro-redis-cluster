@@ -151,3 +151,11 @@ the AI's own fixes created a new hole that a second review pass caught.
 - **Why it was wrong:** a connect timeout is a definite-looking error that only means "slow". If the coordinator treated it like a reset, a short network stall during `add-node` would refuse the change: `cluster-ctl` exits with an error, mrc-check counts a failed schedule step, and the gate fails, although nothing was wrong with the cluster.
 - **How we caught it:** the builder flagged it while reporting the M4-G7 stall, where the coordinator saw a (proxy-made) reset during validation and refused a remove-node.
 - **Fix:** M4-G8 item 2: a connect timeout during validation is retried and shown as stuck; refused stays a refusal; reset stays as M3-G7.
+
+## AI-17: A measurement taken at the wrong moment ruled out the real suspect (diagnosis, M4)
+- **Date:** 2026-12-03
+- **Who:** builder (reported the number) and architect chat (accepted it)
+- **What it suggested or did:** the builder reported that a connect stall happened "with only 333 sockets in TIME_WAIT", so TIME_WAIT build-up could not be the cause. The architect chat accepted this and M4-G8 dropped the TIME_WAIT idea.
+- **Why it was wrong:** 333 was counted before a 15-run loop started; the stall happened at run 15, by which time thousands of sockets were in TIME_WAIT (5,019 after a similar loop). A number from the start of a loop says nothing about the state at its end. The architect chat should have asked when it was measured before using it to rule a cause out.
+- **How we caught it:** the builder noticed while re-running a loop with `netstat` counts taken before and after, and corrected itself in its next report.
+- **Fix:** M4-G9: TIME_WAIT is the prime suspect again; gate runs record the TIME_WAIT count taken right before each run. Lesson: a measurement used as evidence must be taken at the moment of the failure, and its timing stated with it.
