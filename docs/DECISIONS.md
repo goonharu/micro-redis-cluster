@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 8 / 13 decided
+- Decisions: 9 / 13 decided
 - Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) next, blocks M2/M3
 - Last updated: 2026-12-03
 
@@ -20,7 +20,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ✅     | M1        |
 | D7  | Testing strategy                                       | 2 Static cluster| ✅     | M1        |
 | D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ✅     | M3        |
-| D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ⚪     | M3        |
+| D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ✅     | M3        |
 | D10 | Migration strategy                                     | 3 The heart     | ⚪     | M3        |
 | D11 | Router retry + catch-up rules                          | 3 The heart     | ⚪     | M3        |
 | D12 | Coordinator state machine + cluster-ctl semantics      | 3 The heart     | ⚪     | M3        |
@@ -52,7 +52,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q8 (✅ resolved by D8a) (-> D8/D9, from M1-G9): a node's ID for ownership checks must equal the exact string given to `add-node` (D4). D8 should have the coordinator tell each node its ID; the node warns if it differs from `--advertise`.
 - Q9 (-> D11, from M1 step 15): if CONNECTING to a node fails, the command was certainly never sent, so retrying is safe even for pushes. Builder's option A chosen: decide the exact rule in D11; until then M1 behaves as G11 (error, no retry).
 - Q10 (✅ resolved by D8b) (-> D8/D11, from the M1 review): the router holds a fixed `Arc<Router>` {epoch, ring, pools}. In M3 the ring changes while requests are in flight: the router must swap {epoch, ring, pools} as ONE unit, let in-flight requests finish on the view they started with, and retire the pools of removed nodes.
-- Q11 (-> D9/D11, from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
+- Q11 (✅ format resolved by D9b; router handling -> D11) (from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
 
 ## Spec facts (from SPEC.md, not up for decision)
 - S1: Only database 0. SELECT 0 succeeds; any other index is an error.
@@ -215,6 +215,20 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
   - Swapping keeps the existing pools of members that stay (no reconnect storm), creates pools for new members, and drops a removed member's pool when the last request using the old view finishes.
   - Single-flight fetch: if many requests learn of a newer epoch at once, exactly one `MRC.RING` fetch runs and the others wait for its result. A fetched ring whose epoch is not newer than the current view is ignored.
   - No background polling and no coordinator push to routers.
+
+## D9: Ownership check and refusal on storage nodes
+- **Status:** decided (2026-12-03)
+- **Invariant:** at every instant, at most one node is the ACTIVE OWNER of a key, and only the active owner applies commands for it. With D10 handing ownership over only after the data has moved, every acknowledged write lives on the current owner, so none is lost.
+- **D9a What a node checks:** "do I own this key RIGHT NOW, by my own current ring?", checked inside the node's actor immediately before applying the command, in the same synchronous step. The router's epoch is NOT checked and is not sent with data commands (they stay plain Redis on the wire). Rejected: strict epoch fencing (router epoch must equal node epoch): it refuses even keys that aren't moving after every change, and adds no safety, because the router's epoch describes the router's belief, not who actually owns the key.
+- **D9b Refusal format:** `-MRCMOVED <node-epoch>` (a RESP error whose prefix no real Redis error uses). The epoch tells the router whether to fetch a newer ring (D8b). Rejected: including the new owner's address (a second source of ring truth; the router must update its whole view anyway).
+- **D9c The refusal promise:** a refusal means NOTHING was applied. Because the check and the apply happen in one synchronous actor step, a refused command (including RPUSH/LPUSH) definitely did not take effect, so retrying it is safe (Q7, S15). Any reply that is not a refusal may have been applied.
+- **D9d Multi-key commands:** if a node does not own EVERY key of a multi-key command (EXISTS), it refuses the whole command; nothing is half-applied (EXISTS is read-only anyway). The router re-splits after catching up.
+- **Left for D10:** a key in a range that is moving RIGHT NOW may need a second answer ("busy, hold on" instead of "not mine"): either the node holds the request until the move finishes, or refuses it with a distinct try-again reply. D10 decides.
+- **Builder notes:**
+  - The check applies to every data command reaching a node from anyone (router or a direct redis-cli), never to PING, MRC.* or SELECT.
+  - A node with no ring yet (epoch 0) owns nothing and refuses every data command with `-MRCMOVED 0`.
+  - Pure function in common, e.g. `owns(ring, self_id, key) -> bool`, unit-tested over the fixed key sets (D7a), plus actor-level tests that a refused push changes nothing.
+  - Log each refusal at debug (D6b) with the key's position, never the value.
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
