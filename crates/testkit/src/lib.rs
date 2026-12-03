@@ -17,9 +17,25 @@ use bytes::Bytes;
 use mrc_common::client::Client;
 use mrc_common::resp::Frame;
 use tokio::time::timeout;
+use tracing_subscriber::EnvFilter;
 
 /// How long anything may take before the test fails (D7e: generous).
 pub const LIMIT: Duration = Duration::from_secs(10);
+
+/// Send the logs of every process a test starts (debug and up; `RUST_LOG`
+/// overrides) to the test's own output, which `cargo test` shows only when
+/// the test fails (M4-G7). Every helper that starts something calls it;
+/// calling it again changes nothing.
+pub fn init_logs() {
+    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("debug"));
+    // Fails only if a subscriber is already set: this one, from an
+    // earlier call in the same test binary.
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_test_writer()
+        .with_ansi(false)
+        .try_init();
+}
 
 /// Await `future`, failing the test after [`LIMIT`].
 pub async fn within<T>(future: impl Future<Output = T>) -> T {

@@ -8,12 +8,16 @@ use std::time::Duration;
 
 use mrc_common::client::Client;
 use mrc_common::resp::Frame;
+use mrc_common::ring::Ring;
 use mrc_testkit::cluster::{Cluster, start_node};
 use mrc_testkit::proxy::Direction::Requests;
 use mrc_testkit::{ask, bulk, ok, within};
-use tokio::time::{sleep, timeout};
+use tokio::time::timeout;
 
 const KEYS: usize = 300;
+
+/// mrc-check's per-command limit (S16): generous, never a timing check.
+const OP_LIMIT: Duration = Duration::from_secs(30);
 
 async fn change(cluster: &Cluster, command: &str, addr: &str) -> Frame {
     let mut c = within(Client::connect(cluster.coordinator)).await.unwrap();
@@ -81,33 +85,45 @@ async fn pushes_during_a_change_are_applied_exactly_once_s15() {
         })
     };
     new.proxy.wait_held(Requests).await;
+    // The keys that move to the new node (100 virtual nodes, as in Cluster).
+    let mut grown: Vec<String> = cluster.nodes.iter().map(|n| n.id()).collect();
+    grown.push(new.id());
+    let next = Ring::new(grown.iter().map(String::as_str), 100);
+    let moves = |key: &str| **next.owner(key.as_bytes()).unwrap() == *new.id();
 
-    // One push per key, each on its own connection; the ones on moving keys
-    // are parked on their source until the release.
-    let pushes: Vec<_> = (0..60)
+    // One push per key, each on its own connection.
+    let (moving, staying): (Vec<_>, Vec<_>) = (0..60)
         .map(|i| {
-            let router = cluster.routers[0];
-            tokio::spawn(async move {
-                let mut c = Client::connect(router).await.unwrap();
-                let key = format!("l{i}");
-                c.command(vec!["RPUSH".to_owned(), key, format!("x{i}")])
-                    .await
-                    .unwrap()
-            })
+            let (router, key) = (cluster.routers[0], format!("l{i}"));
+            let push = {
+                let key = key.clone();
+                tokio::spawn(async move {
+                    let mut c = Client::connect(router).await.unwrap();
+                    c.command(vec!["RPUSH".to_owned(), key, format!("x{i}")])
+                        .await
+                        .unwrap()
+                })
+            };
+            (key, push)
         })
-        .collect();
-    sleep(Duration::from_millis(300)).await;
-    // Keys that are not moving were not held up (I4).
-    let done = pushes.iter().filter(|p| p.is_finished()).count();
-    assert!(done > 0 && done < pushes.len(), "{done} finished");
+        .partition(|(key, _)| moves(key));
+    assert!(!moving.is_empty() && !staying.is_empty());
+    // Keys that are not moving are answered while the change is stuck in
+    // Copying (I4)...
+    for (key, push) in staying {
+        let reply = timeout(OP_LIMIT, push).await.unwrap().unwrap();
+        assert_eq!(reply, Frame::Integer(1), "{key}");
+    }
+    // ...and moving keys cannot be: they stay parked until step 6, which
+    // cannot come while the IMPORT is held (D10b). No timing involved.
+    for (key, push) in &moving {
+        assert!(!push.is_finished(), "{key} was answered while frozen");
+    }
 
     new.proxy.release(Requests);
-    for push in pushes {
-        let reply = timeout(Duration::from_secs(30), push)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(reply, Frame::Integer(1));
+    for (key, push) in moving {
+        let reply = timeout(OP_LIMIT, push).await.unwrap().unwrap();
+        assert_eq!(reply, Frame::Integer(1), "{key}");
     }
     assert_eq!(within(adding).await.unwrap(), ok());
     let mut c = cluster.client(0).await;

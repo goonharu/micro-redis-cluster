@@ -118,3 +118,44 @@ the AI's own fixes created a new hole that a second review pass caught.
 - **Why it was wrong:** the file-copy tool read the architect chat's edited file before it was fully written, so each write delivered the PREVIOUS version. The editor was innocent.
 - **How we caught it:** checking the file size on the Mac right after a write: it matched the previous edit, not the new one.
 - **Fix:** wait a few seconds after writing, then verify the size on the Mac after every write.
+
+## AI-13: Rewriting files without asking (process, M4 step 3)
+- **Date:** 2026-12-03
+- **Who:** builder
+- **What it suggested or did:** ran `cargo fmt` (which rewrites files) instead of the allow-listed `cargo fmt --check`, and made two edits with `perl -pi` in the shell instead of the edit tool.
+- **Why it was wrong:** CLAUDE.md requires asking before every file edit. Shell rewrites skip the edit tool's review, so Goon could not see or approve those changes. Only the step's own test file changed this time, but the same commands could have touched any file.
+- **How we caught it:** the builder reported it itself in the step 3 report, after checking `git diff --stat`.
+- **Fix:** only `cargo fmt --check`; every file edit goes through the edit tool with Goon's approval. The builder saved the rule to its memory.
+- **Follow-up (Part B item 1):** removing a temporary diagnostic with an edit that replaced text by an empty string joined two lines; `cargo fmt --check` caught it and a second edit fixed it before any commit. Shows why `--check` (report, don't rewrite) is the right tool.
+
+## AI-14: A flaky M3 test that passed the 5-run check (testing, found in M4 step 4)
+- **Date:** 2026-12-03
+- **Who:** builder (M3 tests)
+- **What it suggested or did:** M3's `routed_change` tests passed "5 runs in a row" (D7e) and were merged. One of them also checks correctness with a sleep (`done > 0 && done < 60` after 300ms at `routed_change.rs:102`), after we had already ruled out timing-based asserts in the M3 flaky-test round.
+- **Why it was wrong:** the 5 runs were of the test alone, on a quiet machine. Under load (load average ~7, the full suite in parallel) the file fails about 1 run in 5, on `main` too, and one failure is a client-visible G11 error on a push. A 5-run check that never applies load cannot see load-dependent bugs, and a sleep-based check fails whenever the machine is slow.
+- **How we caught it:** the builder repeated the suites many times while testing M4 step 4 and compared `main`, the step-3 commit and step 4 in a scratch worktree under the same load.
+- **Fix:** M4-G6 (in progress): find the cause of the G11 first (suspected: the test proxy turns its own failed connect into "broke after sending"), fix it, replace the sleep check with a count, and run D7e's 5-run check on the whole workspace suite from now on.
+
+## AI-15: A test proxy that injected failures the spec rules out (testing, found in M4)
+- **Date:** 2026-12-03
+- **Who:** builder (the testkit proxy, M3-G12)
+- **What it suggested or did:** when the proxy's own connect to its target failed, it closed the caller's connection, which the OS had already accepted.
+- **Why it was wrong:** the caller had already connected and, for a router, already written its request, so it saw "connection reset after sending". The spec's failure model has no resets (nothing crashes; the network is only slow). In production a router connects to a node directly, and a failed connect means "never sent", a safe retry (Q9). The proxy turned a slow connect into an unknown outcome, so a push got the G11 error: a client-visible failure that the real system would not produce. During a machine-wide loopback stall of ~7.8s, this also made the coordinator refuse a change.
+- **How we caught it:** M4 step 4 saw a rare G11 under load. Instead of fixing on a guess (M4-G6), the proxy was instrumented and test logs were added (M4-G7), and loop 2 run 15 caught the stall with the full message order.
+- **Fix:** M4-G8: the proxy keeps the caller and retries its own connect with a backoff, so a stall looks like a slow network.
+
+## AI-16: Connect timeouts during validation left undecided (design, found in M4)
+- **Date:** 2026-12-03
+- **Who:** architect chat and builder (M3-G7 came from the builder's M3 plan; the architect chat approved it next to R12)
+- **What it suggested or did:** R12 says a slow node at validation is waited for, never refused, and M3-G7 refuses a change on a connection reset during validation. Neither said what a connect TIMEOUT is.
+- **Why it was wrong:** a connect timeout is a definite-looking error that only means "slow". If the coordinator treated it like a reset, a short network stall during `add-node` would refuse the change: `cluster-ctl` exits with an error, mrc-check counts a failed schedule step, and the gate fails, although nothing was wrong with the cluster.
+- **How we caught it:** the builder flagged it while reporting the M4-G7 stall, where the coordinator saw a (proxy-made) reset during validation and refused a remove-node.
+- **Fix:** M4-G8 item 2: a connect timeout during validation is retried and shown as stuck; refused stays a refusal; reset stays as M3-G7.
+
+## AI-17: A measurement taken at the wrong moment ruled out the real suspect (diagnosis, M4)
+- **Date:** 2026-12-03
+- **Who:** builder (reported the number) and architect chat (accepted it)
+- **What it suggested or did:** the builder reported that a connect stall happened "with only 333 sockets in TIME_WAIT", so TIME_WAIT build-up could not be the cause. The architect chat accepted this and M4-G8 dropped the TIME_WAIT idea.
+- **Why it was wrong:** 333 was counted before a 15-run loop started; the stall happened at run 15, by which time thousands of sockets were in TIME_WAIT (5,019 after a similar loop). A number from the start of a loop says nothing about the state at its end. The architect chat should have asked when it was measured before using it to rule a cause out.
+- **How we caught it:** the builder noticed while re-running a loop with `netstat` counts taken before and after, and corrected itself in its next report.
+- **Fix:** M4-G9: TIME_WAIT is the prime suspect again; gate runs record the TIME_WAIT count taken right before each run. Lesson: a measurement used as evidence must be taken at the moment of the failure, and its timing stated with it.
