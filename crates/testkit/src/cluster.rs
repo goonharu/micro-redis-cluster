@@ -59,6 +59,7 @@ impl Cluster {
     /// Start a cluster whose ring holds all the nodes, at epoch 1. Every
     /// process is ready when this returns.
     pub async fn start(nodes: usize, routers: usize) -> Self {
+        crate::init_logs();
         let mut started = Vec::new();
         for _ in 0..nodes {
             started.push(start_node().await);

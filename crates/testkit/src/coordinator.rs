@@ -23,6 +23,7 @@ pub struct FakeCoordinator {
 impl FakeCoordinator {
     /// Start one that publishes `ring`.
     pub async fn start(ring: &RingInfo) -> Self {
+        crate::init_logs();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let coordinator = Self {
             addr: listener.local_addr().unwrap(),

@@ -17,6 +17,8 @@ tokio.workspace = true
 # and replies.
 tokio-util.workspace = true
 tracing.workspace = true
+# Every process's logs in a failing test's output (M4-G7).
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

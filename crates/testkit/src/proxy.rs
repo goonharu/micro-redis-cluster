@@ -60,6 +60,7 @@ impl Proxy {
     /// Start a proxy on an OS-picked port. Traffic passes freely until told
     /// otherwise.
     pub async fn start(target: SocketAddr) -> Self {
+        crate::init_logs();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let proxy = Self {
             addr: listener.local_addr().unwrap(),
