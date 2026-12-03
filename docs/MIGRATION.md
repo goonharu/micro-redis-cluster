@@ -31,7 +31,7 @@ anything.
 | D8, R10 | How nodes and routers learn a new ring | 2, 3 |
 | D9, R6 | Ownership check and refusal on nodes | 4 |
 | D10, R1-R3 | Freeze, copy, flip | 4, 5 |
-| D11, R5, R7, R8, R11 | Router retry and catch-up | 6 |
+| D11, R5, R7, R11, R13 | Router retry and catch-up | 6 |
 | D12, R4, R9, R12 | Coordinator state machine, cluster-ctl | 5, 10 |
 
 ## 2. Who knows what, and when
@@ -224,13 +224,12 @@ last request using the old view finishes (D8b).
 
 Fetches are single-flight: when many requests need a newer ring at once, one
 `MRC.RING` runs and the others wait for it. A fetched ring that is not newer than
-the current view is ignored. A waiter only accepts a fetch that answers its need
-(R8, R11):
+the current view is ignored; any ring that is newer is installed (R13).
 
-- refused with `MRCMOVED N`: the fetched epoch must be at least N; otherwise it
-  fetches again;
-- after a connection failure: the fetch must have **started after** the failure;
-  otherwise it starts a new one.
+- After a refusal, a waiter may use any fetch.
+- After a connection failure, the fetch must have **started after** the
+  failure; otherwise the waiter starts a new one (R11). An older fetch could
+  still list a node that has since been removed.
 
 ### What an outcome means (D11a, R5)
 | The router saw | Was it applied? | Retry? |
@@ -258,13 +257,22 @@ normal case. Reads are retried because a repeated read changes nothing. A
 repeated SET or push could be applied after a later write, or twice (R5), so
 the client gets an error instead.
 
-### Catching up (D11b)
-- Refused by a node whose epoch is **newer** than the view: fetch (as above),
-  then retry at once on the new owner.
+### Catching up (D11b, R13)
+- Refused with `MRCMOVED N`, N **newer** than the view: fetch. If the fetched
+  ring is newer than the view, install it and retry at once, **even if it is
+  still older than N**: retrying on any view is safe, because the node checks.
+  If it is not newer, back off (5ms, doubling, capped at 100ms) and fetch again.
 - Refused by a node whose epoch is **equal or older**: that node hasn't caught
   up. The ordering rules (section 5) prevent this in a normal change, so it is
   rare; at an equal epoch it is a bug, logged at error level. Retry on the same
-  view after a backoff (5ms, doubling, capped at 100ms).
+  view after the same backoff.
+
+Why a ring older than N is still worth trying: a target installs E+1 at step 4,
+before E+1 is published at step 5. A router two changes behind (at E-1) can be
+refused by such a target with `MRCMOVED E+1` while the coordinator still
+publishes E. Ring E already sends the key to its right owner, which may not be
+moving at all; waiting for E+1 would stall it for nothing (R13 replaced R8,
+which did wait).
 - Any connection failure: fetch a ring that started after the failure, decide
   with the table above, then retry or answer.
 
@@ -373,7 +381,93 @@ drop work only delay it by one short actor step. A router at E keeps sending j
 to S long after the change, and that is correct.
 
 ## 8. Why no acknowledged write is lost
-_TODO_
+A proof sketch, for one change E -> E+1. It applies to every change in turn,
+because each starts only when the previous one has fully finished.
+
+**Terms.** A node *claims* key k when its current ring says it owns k. It is the
+*active owner* of k when it claims k and k is not frozen on it. Only an active
+owner applies commands on k (section 4).
+
+### Lemma: every node's ring is E, E+1, or one under which it owns nothing
+- Before step 1, every member reports epoch E and its own ID (validation, R9).
+- During the change, members only move from E to E+1 (steps 4, 6, 7).
+- A node outside the change is either new (epoch 0, owns nothing), or a removed
+  node (its ring is the one that removed it, where it is not a member, so it owns
+  nothing). A re-added node is "new" until step 4.
+
+### I1. At most one active owner per key, at every instant
+- A key that doesn't move has the same owner X under E and E+1, so only X can
+  claim it, whatever ring each node is on.
+- A key that moves S -> T is claimed under E only by S and under E+1 only by T.
+  - Before step 1: only S is the active owner.
+  - From step 1 until S installs E+1 at step 6, S claims k but k is frozen on S,
+    so S is not active.
+  - T claims k from step 4 on.
+  - So: S before step 1; nobody from step 1 to step 4; only T from step 4 on.
+
+### I2. Every acknowledged write reaches the key's later owners
+Take a write to k that was acknowledged.
+
+1. **If it was applied on S,** it was applied before S's PREPARE step. After that
+   step k is frozen on S, so no write to k is applied there (the check and the
+   apply are one actor step).
+2. **So the snapshot taken at PREPARE holds k with its final value.** No frozen
+   key changes afterwards, and no new key can appear in a frozen range: it is
+   frozen by position, not by name (R1). EXPORT therefore returns every write
+   ever acknowledged on S for every moving key.
+3. **IMPORT puts those values on T before T owns k.** The coordinator waits for
+   every IMPORT ack before step 4. A repeated IMPORT stores the same final
+   values. A late IMPORT copy arriving after T installed E+1 is refused (R3), so
+   it can never overwrite writes T applied after step 4.
+4. **From step 4, writes to k are applied only on T** (I1), on top of the
+   imported value.
+5. **S's copy is gone before anyone could bring k back.** S drops the moved keys
+   at step 6 and acknowledges only after the drop, even when the SETRING is
+   repeated (R2, R10). So the drop has finished before the change finishes, and
+   before any later change could import k into S again.
+6. **Copying never loses data.** There is no DEL, so data never shrinks:
+   overwriting a whole value on import loses nothing, and a target never has to
+   delete anything.
+
+For a list, every acknowledged push is in S's value at the freeze, and every
+later push is appended on T. Nothing in between can be applied anywhere.
+
+### I3. A write is applied at most once
+- A parked request is never applied; it is answered `MRCMOVED`.
+- A router retries only after an outcome that proves nothing was applied: a
+  refusal, a failed connect, or a failure from a non-member judged on a fresh
+  ring (section 6, R11).
+- A SET or push whose outcome is unknown is never retried (R5). So for every
+  write there is at most one copy that could ever be applied.
+
+This is what mrc-check's "duplicate list item" check needs (S15).
+
+### I4. Keys that aren't moving are unaffected
+They are never frozen and never refused for any router's view (the node checks
+its own ring), on any node, at any step. A change touches them only by sharing
+the actor with short chunk steps (section 7d).
+
+### I5. Moving keys stall only briefly
+A command on a moving key waits at most from step 1 to step 6: export and import
+of the moving keys (only those), installing the targets, and publishing. Then it
+needs one refusal, one fetch and one retry. The stall grows with the amount of
+data that moves, not with the total data. Measuring it is experiment D13.
+
+### Progress: every change finishes, every client gets an answer
+- **The coordinator never waits on a client or a router.** Every step only needs
+  replies from nodes. Nodes don't crash and the network delivers, so every step
+  finishes. A SETRING parked behind a drop waits for a finite drop.
+- **A refused router gets closer with every fetch, and reaches the owner once N
+  is published.** A router refused with `MRCMOVED N` installs whatever newer ring
+  the coordinator publishes and tries it (R13). Each install moves its view
+  forward, and the published epoch only grows. A ring the router hasn't seen yet
+  may already route the key to its right owner (section 6). If not, N is
+  published soon: it was installed at step 4 of the change to N, and step 5
+  follows as soon as every target has acked. Only between those two steps can a
+  refusal name an epoch that isn't published yet, and only a router that is at
+  least two changes behind can get one. A target only gains keys, so a router
+  one change behind is never refused by it.
+- **Parked requests are always released** at step 6 of the same change.
 
 ## 9. Slowness, pauses and stuck steps
 _TODO_
