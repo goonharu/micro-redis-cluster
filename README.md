@@ -29,7 +29,7 @@ starting for more detail.
 
 `scripts/start-node.sh` starts one more empty node and prints its address
 (`MRC_NODE_SEQ` picks the port, from 7101 up). `scripts/stop-node.sh` stops the
-node named by `MRC_NODE_ADDR`. Adding a node to the cluster comes in M3.
+node named by `MRC_NODE_ADDR`. Use `cluster-ctl add-node` to make a started node a member.
 
 ### Talk to it
 
@@ -56,7 +56,18 @@ Every process also describes itself: `redis-cli -p 7001 MRC.INFO`.
 
 It talks to the coordinator at `127.0.0.1:7070` unless `--coordinator host:port`
 says otherwise. A node that does not answer within about a second shows `?`.
-`add-node` and `remove-node` come in M3.
+
+Membership changes block until the change has fully finished, then exit 0:
+
+```bash
+addr=$(MRC_NODE_SEQ=1 ./scripts/start-node.sh | tail -n 1)   # e.g. 127.0.0.1:7101
+./target/release/cluster-ctl add-node "$addr"
+./target/release/cluster-ctl remove-node 127.0.0.1:7001
+MRC_NODE_ADDR=127.0.0.1:7001 ./scripts/stop-node.sh       # stop it once it is removed
+```
+
+While a change runs, `status` shows its phase, the copy progress and, if a step
+is retrying, `stuck: <reason>`.
 
 ### Run mrc-check
 
@@ -64,11 +75,28 @@ With the course tools repository next to this one, at `../goms-2026-t1-tools`,
 and the cluster running:
 
 ```bash
-./scripts/check.sh --schedule ""
+cargo build --release --workspace
+./scripts/stop-cluster.sh; ./scripts/start-cluster.sh
+MRC_CHECK_ROUTERS=2 ./scripts/check.sh          # 2 routers; router 6380 is paused (SIGSTOP)
+./scripts/stop-cluster.sh
 ```
 
-This runs traffic only, without membership changes. Other mrc-check options can
-be added the same way.
+With no `--schedule`, mrc-check uses its default schedule: pause a router, add a
+node, resume the router, then remove a node. Any other mrc-check option is passed
+through, for example two changes inside one pause:
+
+```bash
+./scripts/start-cluster.sh
+MRC_CHECK_ROUTERS=2 ./scripts/check.sh --schedule "sleep:5,stop,add,sleep:2,remove,cont,sleep:5"
+./scripts/stop-cluster.sh
+```
+
+`MRC_CHECK_ROUTERS=1` runs one router without pauses, and `--schedule ""` runs
+traffic only. Start a fresh cluster for each run: the default schedule removes
+127.0.0.1:7001. On macOS, turn off VPNs and iCloud Private Relay first, and let
+sockets in TIME_WAIT drain (`netstat -an -p tcp | grep -c TIME_WAIT` under about
+1,000), because loopback connects can stall for several seconds when thousands
+of them pile up.
 
 ### Several machines
 
@@ -210,10 +238,112 @@ error. A retrying command gives up after 20s, counted from its first refusal,
 well before mrc-check's 30s timeout.
 
 ## Experiments
-_TODO (M5): balance, movement, latency during migration, router overhead._
+Full tables and the exact commands are in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+Everything ran on one Mac, all processes on 127.0.0.1, release builds; other apps
+were open, so absolute numbers are rough and the comparisons are what matter.
+
+**Balance** (100,000 keys on 3 nodes, real ring code,
+`cargo run --release -p mrc-common --example experiments`): ratio of the fullest
+node to the average.
+
+| Virtual nodes per node | 1 | 10 | 100 (default) | 1000 |
+|---|---|---|---|---|
+| max / avg | 2.121 | 1.225 | 1.046 | 1.026 |
+
+With one point per node, one node gets 71% of the keys; at 100 the fullest node
+holds 4.6% more than its fair share, and 1000 gains little more.
+
+**Movement** (V = 100): adding a 4th node moves 26.3% of keys and removing 1 of 4
+moves 21.8%, close to the ideal 1/N = 25%, and only to or from the node that
+changes. Naive `hash mod N` would move about 75%.
+
+**Router overhead** (`redis-benchmark -q -t set,get -n 100000 -c 50`): about
+69k requests/s at p50 0.69 ms through a router, against about 148k requests/s at
+p50 0.18 ms talking to one node directly. The extra hop and one request per node
+connection (no pipelining) roughly halve throughput. Caveat: redis-benchmark used
+one fixed key, so this is one hot key on one node.
+
+**Latency during migration** (mrc-check gate runs, 16 clients, 2,000 req/s,
+2 routers, one paused): p50 0.93 ms and p99 7.09 ms with the default schedule;
+p50 1.17 ms and p99 6.17 ms with two changes inside one pause. add-node took
+0.36-0.76 s and remove-node 0.03 s. The max (2.4-2.9 s) is the paused router's
+requests waiting out the SIGSTOP. Moving and non-moving keys were not measured
+separately, so these numbers bound, but do not isolate, how long a moving key
+stalls.
 
 ## Testing
-_TODO_
+```bash
+cargo test --workspace          # about 450 tests
+cargo clippy --workspace --all-targets -- -D warnings
+```
+
+- **Unit tests** for the ring, ownership and frozen predicates, RESP parsing, and
+  the router's retry rules (budget, which failures may be retried).
+- **Actor tests** on a storage node: the order of its decisions, refusals that
+  change nothing, parked commands, the drop before the step-6 acknowledgement.
+- **In-process cluster tests** (`crates/testkit`): real nodes, routers and
+  coordinator in one test process, with a delaying proxy in front of every node
+  and router. The proxy can hold one connection's requests or one command's
+  reply, cut a connection, or stop a node, so each risky interleaving in
+  [docs/MIGRATION.md](docs/MIGRATION.md) section 12 is reproduced on purpose:
+  a push held across two changes is applied exactly once, a router held through
+  an add and a remove catches up while the other router keeps serving, a stale
+  router retries safely past a removed and stopped node, and a checked workload
+  through adds and removes loses nothing. Tests assert states and counts, not
+  timings; every new concurrency test passed 5 runs in a row.
+- **Black box:** `scripts/check.sh` runs mrc-check. M3: default schedule, one
+  router, PASS (119,759 ops, 0 failed). M4: two routers with one paused, PASS
+  with the default schedule (116,005 ops, 0 failed, run `b7f59503`) and with two
+  changes inside one pause (116,878 ops, 0 failed, run `09aa4a9c`).
+
+### Known limitations
+- On macOS, loopback connects sometimes stall for about 8 s when thousands of
+  sockets are in TIME_WAIT. Routers (20 s retry budget) and mrc-check (30 s per
+  command) ride this out, but during `add-node` validation a connect that times
+  out still refuses the change; the planned fix (retry a connect timeout during
+  validation) is designed but not built. A few unit tests with short deadlines
+  (2 s) can fail during such a stall.
+- The gate runs were done once per schedule, not three times.
+- The migration copy scans all keys in one step, and a list larger than RESP's
+  array limit (about a million items) cannot migrate.
 
 ## Where AI got it wrong
-_TODO (M6): from AI-MISTAKES.md._
+The full log, with 17 entries, is [docs/AI-MISTAKES.md](docs/AI-MISTAKES.md).
+I used one Claude chat as the architect (it proposed designs, I decided) and a
+Claude Code agent as the builder. The migration protocol is where they were
+confidently wrong.
+
+**1. Freezing a list of keys instead of a range of positions.** The architect
+chat's first migration design had the source node freeze "exactly the keys it
+will lose" at PREPARE and export that fixed set. A key that does not exist yet is
+not in that set. Trace: PREPARE for epoch E+1 reaches source S; then
+`RPUSH n x` arrives for a NEW key n whose position is moving to T. n is not in
+the frozen list and S still owns it under E, so S applies it and the client gets
+`:1`. The export walks the old list, so n is never copied; when S drops the moved
+range, n is gone and T never had it. An acknowledged write is lost. The builder
+caught it while writing the single-key traces for the migration plan, before any
+code existed. Fix (R1): "frozen" is a test on the key's POSITION,
+`owns(E, key) && !owns(E+1, key)`, checked on every command, so a new key in a
+moving range is parked like any other.
+
+**2. "SET is idempotent, so retrying it is safe."** The architect chat let the
+router retry a SET whose connection broke mid-request. Idempotent is not the same
+as safe to repeat later: SET k v1 is sent on connection 1, which breaks with the
+bytes still unread; the retry on connection 2 succeeds; client B then sets v2;
+finally the node processes connection 1's old bytes and k is v1 again,
+overwriting an acknowledged write. Caught in the builder's review; fix (R5): a
+request whose outcome is unknown is never retried, except reads.
+
+**3. A fix that reopened the bug it fixed.** To stop a late drop deleting keys,
+the step-6 acknowledgement was made to wait for the drop (R2). But a retried
+step-6 message found the node already at the new epoch and was acknowledged at
+once, while the drop was still running, so the original bug was back. A second
+review pass caught it (R10: such a retry waits for the drop too).
+
+**4. A test tool that invented failures.** The builder's test proxy closed an
+already-accepted connection when its own connect to a node failed. A router saw
+"connection broke after sending", could not know whether its push was applied,
+and correctly returned an error to the client: a failure the real system would
+never produce. Instead of fixing a guess, we added logs and repeated the tests
+until one failing run showed the full message order (a machine-wide loopback
+stall), then made the proxy wait and retry like a slow network.
