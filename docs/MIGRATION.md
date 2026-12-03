@@ -283,7 +283,94 @@ Each retry and catch-up is logged at debug; a command retrying for over 1s logs
 a warning.
 
 ## 7. Single-key traces
-_TODO_
+In all traces the ring E has members {S, U}. Key `k` holds the list `[a,b]`.
+
+### 7a. add-node: k moves S -> T while router R2 is paused
+Under E+1 = {S, T, U}, k belongs to T. S is a source, T the target, and U is
+unaffected. Router R1 is running; R2 is paused with a client's `RPUSH k x` in
+hand. This is mrc-check's default schedule (`stop, add, sleep:2, cont`).
+
+```
+ R2            R1            Coordinator        S (source)          T (new)
+ │ view E      │ view E      │ ring E           │ epoch E           │ epoch 0
+ │◀─ RPUSH k x (client C); owner(k)=S under E
+ ✕ SIGSTOP
+               │             │◀─ MRC.ADDNODE T (cluster-ctl)
+               │             │── PING, MRC.INFO ─────────────────────▶│ keys:0, epoch 0
+               │             │── MRC.INFO to S and U: epoch E, own ID
+               │             │── PREPARE E+1 ──▶│ freeze; snapshot {k,...}
+               │             │◀───────── ack ───│
+               │── RPUSH k y ───────────────────▶│ k frozen: PARKED
+               │── RPUSH j z ───────────────────▶│ j not moving: applied, :n
+               │             │── EXPORT ───────▶│
+               │             │◀── k=[a,b], ... ─│
+               │             │── IMPORT E+1 k [a,b] ───────────────────▶│ stored, still refused
+               │             │── SETRING E+1 ──────────────────────────▶│ installs, ID = T
+               │             │◀─────────────────────────────── :E+1 ───│ T serves k=[a,b]
+               │             │ publish: MRC.RING answers E+1
+               │             │── SETRING E+1 ──▶│ install, unfreeze
+               │◀────────────── -MRCMOVED E+1 ──│ (parked RPUSH k y released)
+               │             │                  │ drop k, ...
+               │             │◀───── :E+1 ──────│ (only after the drop)
+               │── MRC.RING ▶│
+               │◀─ E+1 ──────│ swap view: owner(k)=T
+               │── RPUSH k y ──────────────────────────────────────────▶│ [a,b,y]  :3
+               │             │── SETRING E+1 to U ── ack
+               │             │── +OK to cluster-ctl (exit 0)
+ ▶ SIGCONT (2s later)
+ │── RPUSH k x ───────────────────────────────▶│ S at E+1: not owner
+ │◀──────────────────────────── -MRCMOVED E+1 ─│ nothing applied
+ │── MRC.RING ──────────────────▶│
+ │◀─ E+1 ───────────────────────│ swap view (S, U pools kept; T pool new)
+ │── RPUSH k x ────────────────────────────────────────────────────────▶│ [a,b,y,x]  :4
+ │──▶ client C gets :4
+```
+
+x and y are each applied exactly once, and neither client sees the refusal.
+Client C's request took the pause (the add-node time plus 2s), one refusal, one
+fetch and one push; that must stay under mrc-check's 30s.
+
+**Variants, by where R2 was stopped:**
+- **R2 had written `RPUSH k x`, and S read it before PREPARE:** S applied it
+  (`[a,b,x]`), so the export carries x to T. The `:3` reply waits in R2's socket;
+  after SIGCONT, R2 reads it and passes it on. Nodes never close an idle
+  connection, so it is still there.
+- **R2 had written it, and S read it after PREPARE:** it is parked. At step 6
+  `-MRCMOVED E+1` waits in R2's socket; after SIGCONT, R2 continues exactly as
+  in the last four lines above.
+- **R2 sleeps through two changes** (say, k later moves back to S): R2 still
+  sends to S under E, and S, which owns k again under its own ring, simply
+  applies it. The node decides by its own ring, never the router's.
+
+### 7b. remove-node: k moves S -> U, and S is then stopped
+Under E+1 = {U, ...}, k belongs to U. S is the only source; U is a target.
+R2 is paused with `RPUSH k x` for S, and resumes after mrc-check's `--stop-node`
+has stopped S.
+
+1. Steps 1-7 run as in 7a with the roles swapped: S freezes, its keys are
+   copied into their new owners, targets install E+1, E+1 is published, S
+   installs E+1 (owning nothing now), answers its parked requests, drops every
+   key, then acks. cluster-ctl exits 0. S is stopped.
+2. R2 resumes and writes `RPUSH k x` on its pooled connection to S. It reads
+   EOF or a reset: "broke after sending". (On a new connection: "connect
+   failed", which is safe at once.)
+3. R2 fetches a ring, starting after the failure (R11): E+1. S is not a member,
+   so the request was never applied (section 6), and the retry is safe.
+4. R2 swaps its view; owner(k) = U. `RPUSH k x` to U: applied once.
+
+If S was not stopped, step 2 instead gets `-MRCMOVED E+1` from S, as in 7a.
+
+### 7c. A key created during the freeze (R1)
+During 7a, R1 sends `SET n v` where n doesn't exist yet and its position moves
+to T. S checks the position: `owns(E,n) && !owns(E+1,n)`, so it parks the SET.
+At step 6 it gets `MRCMOVED E+1`, and the SET is applied on T. Had S applied it
+instead, n would not be in the export snapshot, never reach T, and be lost.
+
+### 7d. A key that isn't moving
+Key j stays on S (or on U) under both rings. Every command on it is applied at
+once, from any router with any view, at every step; S's chunks of EXPORT and
+drop work only delay it by one short actor step. A router at E keeps sending j
+to S long after the change, and that is correct.
 
 ## 8. Why no acknowledged write is lost
 _TODO_
