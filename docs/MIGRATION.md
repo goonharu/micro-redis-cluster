@@ -210,7 +210,77 @@ Before step 1 a change can be refused; after step 1 it can only be finished.
   reply means a bug, so it should never happen.
 
 ## 6. The router: retry and catch-up
-_TODO_
+A router never learns about a change by being told. It learns when a node
+refuses it, or when a connection fails, and then it fetches the published ring
+from the coordinator (D8b). In between, any view, however old, is safe to use:
+the node checks every command.
+
+### The view
+The router keeps its view as one immutable unit, `View {epoch, ring, pools}`. A
+request takes the view once at its start and uses it until it finishes, so a
+swap never changes a request half-way. A swap keeps the pools of members that
+stay, creates pools for new members, and drops a removed member's pool when the
+last request using the old view finishes (D8b).
+
+Fetches are single-flight: when many requests need a newer ring at once, one
+`MRC.RING` runs and the others wait for it. A fetched ring that is not newer than
+the current view is ignored. A waiter only accepts a fetch that answers its need
+(R8, R11):
+
+- refused with `MRCMOVED N`: the fetched epoch must be at least N; otherwise it
+  fetches again;
+- after a connection failure: the fetch must have **started after** the failure;
+  otherwise it starts a new one.
+
+### What an outcome means (D11a, R5)
+| The router saw | Was it applied? | Retry? |
+|---|---|---|
+| `-MRCMOVED <epoch>` (refused, or parked and released) | No (D9c) | Yes, any command |
+| Connecting failed | No: never sent | Yes, any command |
+| A failure from a node that is not a member of a ring fetched after the failure | No (see below) | Yes, any command |
+| The connection broke after sending, and the node is still a member | Unknown | Reads only (GET, LRANGE, LLEN, EXISTS). SET and pushes: no, the client gets the G11 error |
+| Any other reply, including WRONGTYPE and other errors | Yes | No: it goes to the client |
+
+**Why a failure from a non-member is safe (Q12).** A node that is no longer a
+member was removed. As the only source of its remove-node, it froze all of its
+keys at step 1, so after that it applied nothing. Everything it applied before
+was answered at once, long before the change finished and long before anyone
+could stop it. Each connection carries one request at a time, so when the node
+is stopped it has no unread bytes and its socket closes normally (FIN): a reply
+it already sent still reaches the router, even a paused one, before the
+connection ends. So a failure without a reply means the request was never
+applied. This relies on one request per connection: pipelining to nodes would
+break it.
+
+**Why "unknown" doesn't happen in practice (D11e).** Under the failure model a
+member never closes a connection on its own, so the fourth row is a bug, not a
+normal case. Reads are retried because a repeated read changes nothing. A
+repeated SET or push could be applied after a later write, or twice (R5), so
+the client gets an error instead.
+
+### Catching up (D11b)
+- Refused by a node whose epoch is **newer** than the view: fetch (as above),
+  then retry at once on the new owner.
+- Refused by a node whose epoch is **equal or older**: that node hasn't caught
+  up. The ordering rules (section 5) prevent this in a normal change, so it is
+  rare; at an equal epoch it is a bug, logged at error level. Retry on the same
+  view after a backoff (5ms, doubling, capped at 100ms).
+- Any connection failure: fetch a ring that started after the failure, decide
+  with the table above, then retry or answer.
+
+An EXISTS refused by any of its owners is redone as a whole under the new view,
+never patched: one sum never mixes answers from two views (D11d).
+
+### Budget (D11c, R7)
+A client command may spend up to 20s retrying and catching up, counted from its
+**first** refusal or failure (not from when it arrived, so time spent paused
+doesn't count). After that the client gets the G11 error. That ends before
+mrc-check's 30s timeout, and giving up on a refused push is safe because nothing
+was applied. A **parked** request is not retrying: it is one request that hasn't
+been answered yet, and it has no timeout.
+
+Each retry and catch-up is logged at debug; a command retrying for over 1s logs
+a warning.
 
 ## 7. Single-key traces
 _TODO_
