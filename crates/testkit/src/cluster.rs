@@ -138,7 +138,7 @@ async fn start_router(coordinator: SocketAddr) -> SocketAddr {
     let span = role_span(Role::Router, &id);
     tokio::spawn(
         async move {
-            let router = Router::new(&ring);
+            let router = Router::new(&coordinator.to_string(), &ring);
             mrc_router::server::run(listener, &id, router, ServerConfig::default()).await;
         }
         .instrument(span),

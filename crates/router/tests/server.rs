@@ -43,7 +43,7 @@ async fn start_router(nodes: &[String]) -> SocketAddr {
         let mut c = Client::connect(node.as_str()).await.unwrap();
         assert_eq!(ask(&mut c, &push).await, Frame::Integer(5));
     }
-    let router = Router::new(&info);
+    let router = Router::new("127.0.0.1:1", &info);
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(async move {

@@ -76,6 +76,12 @@ async fn serve(args: Args, addr: &str) -> ExitCode {
         }
     };
     log_listening(&listener);
-    server::run(listener, addr, Router::new(&ring), ServerConfig::default()).await;
+    server::run(
+        listener,
+        addr,
+        Router::new(&args.coordinator, &ring),
+        ServerConfig::default(),
+    )
+    .await;
     ExitCode::SUCCESS
 }

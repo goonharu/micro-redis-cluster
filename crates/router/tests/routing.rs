@@ -70,7 +70,7 @@ async fn start_nodes(count: usize) -> Vec<String> {
 
 fn router(addrs: &[String]) -> Router {
     let members = addrs.iter().map(|addr| addr.as_str().into()).collect();
-    Router::new(&RingInfo::new(1, VNODES, members).unwrap())
+    Router::new("127.0.0.1:1", &RingInfo::new(1, VNODES, members).unwrap())
 }
 
 /// Give every reachable node of `addrs` the ring of all of them, at epoch 1,

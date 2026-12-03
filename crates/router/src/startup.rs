@@ -39,7 +39,8 @@ pub async fn fetch_ring(coordinator: &str, limit: Duration) -> Result<RingInfo, 
     }
 }
 
-async fn fetch_once(coordinator: &str) -> Result<RingInfo, String> {
+/// One `MRC.RING`, on a new connection.
+pub(crate) async fn fetch_once(coordinator: &str) -> Result<RingInfo, String> {
     let mut client = Client::connect(coordinator)
         .await
         .map_err(|err| format!("cannot connect: {err}"))?;

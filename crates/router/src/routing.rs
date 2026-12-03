@@ -11,34 +11,84 @@ use mrc_common::ring::{NodeId, Ring};
 use mrc_common::ring_info::RingInfo;
 use tracing::error;
 
+use crate::fetch::{Fetcher, Ticket};
 use crate::pool::NodePool;
 
 /// What a client sees when a command's node cannot answer (M1 G11).
 pub const NODE_UNAVAILABLE: &str = "ERR internal error: storage node unavailable";
 
-/// The router: its current view, swapped whole when a newer ring arrives.
+/// The router: its current view, swapped whole when a newer ring arrives,
+/// and the fetches that bring one (D8b).
 #[derive(Debug)]
 pub struct Router {
-    /// Held only to clone or replace the `Arc`, never across an `.await`.
-    current: RwLock<Arc<View>>,
+    views: Arc<Views>,
+    fetcher: Fetcher,
 }
 
 impl Router {
-    pub fn new(info: &RingInfo) -> Self {
+    /// A router starting from `info`, catching up from the coordinator at
+    /// `coordinator`.
+    pub fn new(coordinator: &str, info: &RingInfo) -> Self {
+        let views = Arc::new(Views::new(info));
         Self {
-            current: RwLock::new(Arc::new(View::new(info, &HashMap::new()))),
+            fetcher: Fetcher::new(coordinator, Arc::clone(&views)),
+            views,
         }
     }
 
     /// The view in use now. A request takes it once and keeps it until it
     /// finishes, so a swap never changes a request half-way (D8b).
     pub fn view(&self) -> Arc<View> {
-        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
+        self.views.get()
     }
 
     /// The epoch of the view in use.
     pub fn epoch(&self) -> i64 {
         self.view().epoch()
+    }
+
+    /// Install `info` if it is newer than the view in use (R13). Returns
+    /// whether it was installed.
+    pub fn install(&self, info: &RingInfo) -> bool {
+        self.views.install(info)
+    }
+
+    /// Mark the moment a connection failed: a fetch for it must start after
+    /// this (R11).
+    pub fn ticket(&self) -> Ticket {
+        self.fetcher.ticket()
+    }
+
+    /// Fetch the published ring, single-flight, and install it if newer
+    /// (R13). With a ticket, only a fetch started after it will do (R11);
+    /// without one, a fetch already running will. Returns the ring fetched,
+    /// newer or not.
+    pub async fn fetch(&self, after: Option<Ticket>) -> Result<RingInfo, String> {
+        self.fetcher.fetch(after).await
+    }
+
+    /// Run one client command under the current view.
+    pub async fn execute(&self, command: Command) -> Frame {
+        self.view().execute(command).await
+    }
+}
+
+/// The current view, shared by the router and its fetches.
+#[derive(Debug)]
+pub(crate) struct Views {
+    /// Held only to clone or replace the `Arc`, never across an `.await`.
+    current: RwLock<Arc<View>>,
+}
+
+impl Views {
+    fn new(info: &RingInfo) -> Self {
+        Self {
+            current: RwLock::new(Arc::new(View::new(info, &HashMap::new()))),
+        }
+    }
+
+    pub(crate) fn get(&self) -> Arc<View> {
+        Arc::clone(&self.current.read().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// Install `info` if it is newer than the view in use; a ring that is not
@@ -47,7 +97,7 @@ impl Router {
     /// Members that stay keep their pools, and so their idle connections; new
     /// members get new pools. A removed member's pool goes away when the last
     /// request still using an older view finishes.
-    pub fn install(&self, info: &RingInfo) -> bool {
+    pub(crate) fn install(&self, info: &RingInfo) -> bool {
         // Built under the write lock, so two installs cannot both build from
         // the same old view; building only clones `Arc`s and hashes vnodes,
         // never awaits.
@@ -57,11 +107,6 @@ impl Router {
         }
         *current = Arc::new(View::new(info, &current.pools));
         true
-    }
-
-    /// Run one client command under the current view.
-    pub async fn execute(&self, command: Command) -> Frame {
-        self.view().execute(command).await
     }
 }
 
@@ -175,6 +220,8 @@ mod tests {
     use super::*;
 
     const LIMIT: Duration = Duration::from_secs(10);
+    /// Refuses connections at once; these tests never fetch.
+    const NO_COORDINATOR: &str = "127.0.0.1:1";
     const GET_K: &[u8] = b"*2\r\n$3\r\nGET\r\n$1\r\nk\r\n";
 
     fn ring(epoch: i64, members: &[&str]) -> RingInfo {
@@ -211,7 +258,7 @@ mod tests {
 
     #[test]
     fn only_a_newer_ring_is_installed_r13() {
-        let router = Router::new(&ring(2, &["127.0.0.1:7001"]));
+        let router = Router::new(NO_COORDINATOR, &ring(2, &["127.0.0.1:7001"]));
         assert!(!router.install(&ring(2, &["127.0.0.1:7002"])));
         assert!(!router.install(&ring(1, &["127.0.0.1:7002"])));
         assert_eq!(router.epoch(), 2);
@@ -229,7 +276,7 @@ mod tests {
             NodeId::from("127.0.0.1:7002"),
             NodeId::from("127.0.0.1:7003"),
         );
-        let router = Router::new(&ring(1, &[&a, &b]));
+        let router = Router::new(NO_COORDINATOR, &ring(1, &[&a, &b]));
         let old = router.view();
         assert!(router.install(&ring(2, &[&b, &c])));
         let new = router.view();
@@ -245,7 +292,7 @@ mod tests {
     async fn a_request_finishes_on_its_view_and_the_removed_pool_goes_after_it_d8b() {
         let (node_a, a) = fake().await;
         let (node_b, b) = fake().await;
-        let router = Arc::new(Router::new(&ring(1, &[&a])));
+        let router = Arc::new(Router::new(NO_COORDINATOR, &ring(1, &[&a])));
         let removed = Arc::downgrade(router.view().pool(&a.as_str().into()).unwrap());
 
         let in_flight = get(&router);
