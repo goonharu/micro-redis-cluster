@@ -4,7 +4,7 @@ Source of truth for the builder. Only Goon (via the architect chat) edits this f
 
 ## Progress
 - Decisions: 12 / 13 decided
-- Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) done, M2/M3 unblocked; D13 needed by M5
+- Phase: M0 (4fbbedb), M1 (e998c2c), M2 (a4119ac) merged; Round 3 revised (R1-R13); M3 next; D13 needed by M5
 - Last updated: 2026-12-03
 
 Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
@@ -33,7 +33,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 |----|---------------------------------------------------------------------------|-----------|----------|--------|
 | M0 | Scaffold: layout, strip Mini 2 extras, add LRANGE/LLEN/EXISTS, node tests | -         | D1-D3    | ✅     |
 | M1 | Static cluster: fixed ring, routers route, cluster-ctl status, start script | Day 2   | D4-D7    | ✅     |
-| M2 | Migration plan written: messages, order, single-key sequence, proof sketch | Day 3    | D8-D12   | ⚪     |
+| M2 | Migration plan written: messages, order, single-key sequence, proof sketch | Day 3    | D8-D12   | ✅     |
 | M3 | Live add-node / remove-node with epochs + refusals; checker, 1 router     | Day 6     | M2       | ⚪     |
 | M4 | Several routers, one paused; checker passes                               | Day 7     | M3       | ⚪     |
 | M5 | Experiments: balance, movement, migration latency, router overhead        | Day 8     | D13, M4  | ⚪     |
