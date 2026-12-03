@@ -3,7 +3,7 @@
 Source of truth for the builder. Only Goon (via the architect chat) edits this file.
 
 ## Progress
-- Decisions: 7 / 13 decided
+- Decisions: 8 / 13 decided
 - Phase: M0 merged (4fbbedb), M1 merged (e998c2c); Round 3 (D8-D12) next, blocks M2/M3
 - Last updated: 2026-12-03
 
@@ -19,7 +19,7 @@ Legend: ⚪ not started · 🟡 in discussion · ✅ decided · 🔁 revised
 | D5  | Ports, startup scripts, pid files                      | 2 Static cluster| ✅     | M1        |
 | D6  | Logging + `cluster-ctl status` output                  | 2 Static cluster| ✅     | M1        |
 | D7  | Testing strategy                                       | 2 Static cluster| ✅     | M1        |
-| D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ⚪     | M3        |
+| D8  | How ring/epoch updates reach routers and nodes         | 3 The heart     | ✅     | M3        |
 | D9  | Ownership check + refusal reply on storage nodes       | 3 The heart     | ⚪     | M3        |
 | D10 | Migration strategy                                     | 3 The heart     | ⚪     | M3        |
 | D11 | Router retry + catch-up rules                          | 3 The heart     | ⚪     | M3        |
@@ -49,9 +49,9 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - Q7 (-> D11, input from builder sanity check): replies are never lost (SPEC failure model) but can be late, and a router
   can be paused mid-request. So RPUSH/LPUSH may be retried only after an explicit refusal from the node, never after a
   timeout or reconnect, and pushes can't have a client-facing timeout. Decide the exact rule in D11.
-- Q8 (-> D8/D9, from M1-G9): a node's ID for ownership checks must equal the exact string given to `add-node` (D4). D8 should have the coordinator tell each node its ID; the node warns if it differs from `--advertise`.
+- Q8 (✅ resolved by D8a) (-> D8/D9, from M1-G9): a node's ID for ownership checks must equal the exact string given to `add-node` (D4). D8 should have the coordinator tell each node its ID; the node warns if it differs from `--advertise`.
 - Q9 (-> D11, from M1 step 15): if CONNECTING to a node fails, the command was certainly never sent, so retrying is safe even for pushes. Builder's option A chosen: decide the exact rule in D11; until then M1 behaves as G11 (error, no retry).
-- Q10 (-> D8/D11, from the M1 review): the router holds a fixed `Arc<Router>` {epoch, ring, pools}. In M3 the ring changes while requests are in flight: the router must swap {epoch, ring, pools} as ONE unit, let in-flight requests finish on the view they started with, and retire the pools of removed nodes.
+- Q10 (✅ resolved by D8b) (-> D8/D11, from the M1 review): the router holds a fixed `Arc<Router>` {epoch, ring, pools}. In M3 the ring changes while requests are in flight: the router must swap {epoch, ring, pools} as ONE unit, let in-flight requests finish on the view they started with, and retire the pools of removed nodes.
 - Q11 (-> D9/D11, from M1 step 13): in M1 the router passes node replies through unchanged (except EXISTS checks). From M3, a node's ownership/epoch REFUSAL must be caught by the router and never passed through to a client.
 
 ## Spec facts (from SPEC.md, not up for decision)
@@ -196,6 +196,25 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 - **D7d mrc-check:** `cargo test` stays self-contained (no dependency on the tools repo). mrc-check runs via `scripts/check.sh` as a milestone gate: M3 = default schedule, 1 router; M4 = 2 routers, one paused; before demo day = a long `--repeat` soak run plus a `--strict` run for information. In-process tests do their own lighter checks: every acknowledged write present, no push applied twice.
 - **D7e Flakiness rules:** no sleep-based timing for correctness (wait on real readiness signals); generous timeouts; every new concurrency test runs 5 times in a row before its milestone merges.
 - **D7f CI:** a GitHub Actions workflow runs `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace` on every push and pull request.
+
+## D8: How ring and epoch updates reach nodes and routers
+- **Status:** decided (2026-12-03)
+- **Key principle:** a stale ROUTER is never a correctness problem (nodes refuse, the router catches up); a stale NODE would be, because nodes are the safety check. So what nodes believe, and WHEN they start believing it, is controlled exactly by the coordinator; routers learn lazily.
+- **D8a Nodes: the coordinator pushes, and waits for an ack.** Rejected: nodes polling (nobody controls when a node switches, so no safe cutover can be sequenced).
+- **D8b Routers: lazy, they learn on refusal.** A node's refusal (format in D9) carries the node's epoch; if it is newer than the router's, the router fetches `MRC.RING` from the coordinator and retries (retry rules in D11). Rejected: coordinator push to routers (needs a router registry, and a paused router can't receive it) and polling (a paused router is stale regardless, so refusals are needed anyway; one more moving part).
+- **No-lost-write / ownership impact:** D8 only moves information. WHAT a node refuses is D9; the ORDER of pushes during a migration is D10/D12; how a router retries is D11.
+- **Builder notes (nodes):**
+  - New internal command on nodes: `MRC.SETRING <your-id> <epoch> <vnodes> <member>...` (members sorted, same validation as `MRC.RING`). Reply: an integer, the node's epoch after handling it.
+  - A node installs the ring only if `epoch` is greater than its current epoch; an equal or older epoch is ignored (no change) and still answered with the node's current epoch. So pushes are idempotent and safe to resend.
+  - Installing happens INSIDE the node's actor, as a new `Request` variant. Every command handled after the install sees the new ring, every command before it saw the old one; nothing in between. D9 relies on this.
+  - `<your-id>` (Q8): the first `MRC.SETRING` fixes the node's ID. If it differs from `--advertise`, log a warning (keep the given ID: D4 says the add-node string is the ID). A later `MRC.SETRING` with a different ID is refused with an error and changes nothing.
+  - A node starts at epoch 0 with no ring until its first `MRC.SETRING`. `MRC.INFO` shows its real epoch from then on (replaces M1-G10).
+  - Coordinator startup (replaces M1's "routers can fetch at once"): the coordinator pushes epoch 1 to every initial `--node` and retries until each has acked; until all have, `MRC.RING` answers an error such as `ERR not ready`, which routers already retry within their 10s startup window. `start-cluster.sh` starts in the order nodes -> coordinator -> routers.
+- **Builder notes (routers):**
+  - Keep the current view as ONE immutable unit `View { epoch, ring, pools }` behind a lock that is held only to clone or replace an `Arc<View>` (std `RwLock<Arc<View>>`; no new dependency). Each request takes the `Arc` once at its start and uses that view to the end, so a swap never changes a request half-way.
+  - Swapping keeps the existing pools of members that stay (no reconnect storm), creates pools for new members, and drops a removed member's pool when the last request using the old view finishes.
+  - Single-flight fetch: if many requests learn of a newer epoch at once, exactly one `MRC.RING` fetch runs and the others wait for its result. A fetched ring whose epoch is not newer than the current view is ignored.
+  - No background polling and no coordinator push to routers.
 
 ## M1 clarifications (decided 2026-12-02, from the builder's M1 plan)
 - **Plan:** the 20 steps as proposed (rustfmt, CI, reply decoding, client, ring, ranges/diff, MRC.RING, per-role session, shared accept loop, node MRC.INFO, coordinator, router connections, routing + EXISTS split, router binary, in-process cluster + proxy, cluster-ctl status, scripts, README). Exit check: test, clippy and fmt pass; each new concurrency test passes 5 times in a row (D7e); plus a `check.sh --schedule ""` smoke run.
