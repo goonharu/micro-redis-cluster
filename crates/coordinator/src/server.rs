@@ -7,7 +7,7 @@ use std::time::Duration;
 use futures_util::future::join_all;
 use mrc_common::client::Client;
 use mrc_common::connection::{self, Request};
-use mrc_common::info::{self, Info};
+use mrc_common::info::{Info, NodeInfo};
 use mrc_common::resp::Frame;
 use mrc_common::ring::NodeId;
 use mrc_common::ring_info::RingInfo;
@@ -60,6 +60,7 @@ impl Coordinator {
             Request::Internal(Internal::Info) => Info {
                 role: Role::Coordinator,
                 addr: &self.addr,
+                id: None,
                 epoch: self.ring.epoch(),
                 keys: None,
             }
@@ -111,13 +112,13 @@ async fn node_keys(addr: &NodeId) -> Option<i64> {
         node.command(["MRC.INFO"]).await
     };
     match timeout(NODE_LIMIT, ask).await {
-        Ok(Ok(reply)) => {
-            let keys = info::node_keys(&reply);
-            if keys.is_none() {
-                error!(node = %addr, "malformed MRC.INFO reply");
+        Ok(Ok(reply)) => match NodeInfo::from_frame(&reply) {
+            Ok(info) => Some(info.keys),
+            Err(err) => {
+                error!(node = %addr, %err, "bad MRC.INFO reply");
+                None
             }
-            keys
-        }
+        },
         Ok(Err(err)) => {
             warn!(node = %addr, %err, "node not answering");
             None

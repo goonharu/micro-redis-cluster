@@ -102,7 +102,8 @@ async fn mrc_info_describes_the_node_d6d() {
     let addr = start().await;
     let pid = std::process::id();
     let info = |keys: usize| {
-        let text = format!("role:node\r\naddr:{addr}\r\nepoch:0\r\npid:{pid}\r\nkeys:{keys}\r\n");
+        let text =
+            format!("role:node\r\naddr:{addr}\r\nid:\r\nepoch:0\r\npid:{pid}\r\nkeys:{keys}\r\n");
         format!("${}\r\n{text}\r\n", text.len())
     };
     let mut c = Client::connect(addr).await;

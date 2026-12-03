@@ -36,11 +36,13 @@ async fn answer(id: u64, node: &NodeHandle, addr: &str, request: Request) -> Fra
     }
 }
 
-/// The node's `MRC.INFO` reply (D6d). Epoch 0: a node has no ring yet (M1 G10).
+/// The node's `MRC.INFO` reply (D6d). No ID and epoch 0: the node has no ring
+/// yet (M1 G10; `MRC.SETRING` arrives in M3 step 6).
 fn info(addr: &str, keys: usize) -> Frame {
     Info {
         role: Role::Node,
         addr,
+        id: Some(""),
         epoch: 0,
         keys: Some(keys),
     }

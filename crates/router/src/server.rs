@@ -37,6 +37,7 @@ async fn answer(id: u64, router: &Router, addr: &str, request: Request) -> Frame
         Request::Internal(Internal::Info) => Info {
             role: Role::Router,
             addr,
+            id: None,
             epoch: router.epoch(),
             keys: None,
         }
