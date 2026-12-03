@@ -4,7 +4,7 @@ Source of truth for the builder. Only Goon (via the architect chat) edits this f
 
 ## Progress
 - Decisions: 12 / 13 decided
-- Phase: M0 (4fbbedb), M1 (e998c2c), M2 (a4119ac), M3 (3295655) merged; M4 next; D13 needed by M5
+- Phase: M0 (4fbbedb), M1 (e998c2c), M2 (a4119ac), M3 (3295655) merged; M4 in progress (branch `m4-paused-router`); D13 needed by M5
 - M3 gate (2026-12-03): mrc-check default schedule, 1 router: PASS, 119,759 ops, 0 failed, no violations (run f010bd98).
 - Last updated: 2026-12-03
 
@@ -36,7 +36,7 @@ Rounds 1-2 unblock building M0-M1. Round 3 is designed while M0-M1 are built.
 | M1 | Static cluster: fixed ring, routers route, cluster-ctl status, start script | Day 2   | D4-D7    | ✅     |
 | M2 | Migration plan written: messages, order, single-key sequence, proof sketch | Day 3    | D8-D12   | ✅     |
 | M3 | Live add-node / remove-node with epochs + refusals; checker, 1 router     | Day 6     | M2       | ✅     |
-| M4 | Several routers, one paused; checker passes (+ two changes in one pause, R13) | Day 7 | M3       | ⚪     |
+| M4 | Several routers, one paused; checker passes (+ two changes in one pause, R13) | Day 7 | M3       | 🟡     |
 | M5 | Experiments: balance, movement, migration latency, router overhead        | Day 8     | D13, M4  | ⚪     |
 | M6 | Hardening, tester-agent audit, README, tag 1.0.0                          | Day 9     | M5       | ⚪     |
 
@@ -319,6 +319,15 @@ The builder's M2 review found holes in the architect chat's D8-D12. Ruled by Goo
 - **R12 (N3) No timeouts on validation calls either.** D12d/R4/R9 refuse a change only on a DEFINITE answer: connection refused, wrong epoch or ID, keys > 0, not a member, or the last node. Slowness is never treated as failure anywhere in the protocol; mrc-check's `--ctl-timeout` (300s) bounds a process that never answers.
 - **R13 (N4, replaces R8) A newer ring is always installed and TRIED.** After a refusal, a router installs any fetched ring that is newer than its current view and retries on it at once, even if that ring is older than the epoch N in the refusal (retrying on any view is safe: the node always checks, D9). Only if it is refused again and the fetched ring is NOT newer than its view does it back off (D11b: 5ms doubling, capped at 100ms) and fetch again. Failures still require a fetch started after the failure (R11). Why R8 was wrong: a target installs E+1 at step 4, before E+1 is published at step 5, so a router two changes behind could be refused with E+1 while the coordinator still publishes E; R8 made it re-fetch in a tight loop, stalling a key that wasn't even moving (breaks I4), although ring E already routed it to its correct owner. The D10e claim "a refused router always finds E+1" holds only for routers one change behind. (Builder's M2 writing pass.)
 - **Assumptions recorded:** Q12's "a failure from a non-member is a safe retry" relies on ONE request per connection (a stopped node closes with FIN; a reply already sent still reaches a paused router). Pipelining to nodes would break it. EXPORT/IMPORT chunks are limited by bytes as well as by key count, so a chunk never exceeds the RESP size limits (wire details in the M3 plan).
+
+## M4 clarifications (decided 2026-12-03, from the builder's M4 plan)
+- **Plan:** approved as proposed: branch `m4-paused-router` from `main` (9810a94, already pushed, no pull needed). Part A tests (steps 1-5), Part B fixes only if Part A finds something (each fix first reported with a concrete failing message order), Part C gate (steps 7-8). No production changes are expected: router catch-up is per request and doesn't depend on the number of routers.
+- **Test style:** new tests assert invariants and counts (every acknowledged write present, no duplicate pushes, a bounded number of ring fetches), never tight timings; any latency bound is generous. Lesson from the M3 flaky-test round (AI-10, AI-11).
+- **M4-G1 (gate 2 vs R13):** mrc-check runs schedule steps one after another and `remove` blocks, so `stop,add,sleep:2,remove,cont` wakes the paused router two changes behind with both epochs already published; it never puts a router inside steps 4-5 where a refusal carries an unpublished epoch. Accepted: gate 2 is the black-box "two changes behind" run, and the in-process Router + proxy test (plan step 5) is the proof for R13's window. The limit is written in MIGRATION.md section 12. Rejected: short `--repeat` stop/cont cycles hoping to land in the window (timing luck; a pass proves little).
+- **M4-G2 (holding step 4 in-process):** extend the testkit proxy to hold the reply to a NAMED command anywhere on a connection (parse RESP frames on the request side, reusing `common`'s RESP parser), so the coordinator's step-4 `MRC.SETRING` to one target can be held while router traffic through the same proxy flows. Test-only (D7c, extends M3-G12). Rejected: the fake coordinator (skips the real coordinator's step order) and a feature-flagged coordinator pause hook (a production hook).
+- **M4-G3 (modelling a paused router):** in-process tests use proxies only: a client-side proxy in front of each router (plan step 1) plus the existing node-side holds. The real SIGSTOP/SIGCONT is the mrc-check gate's job. Rejected: spawning the router binary and sending `kill -STOP` from tests (Unix-only, leaves the D7b in-process model, duplicates the gate).
+- **M4-G4 (gate runs):** gate 1 (default schedule, 2 routers, one paused) and gate 2 (`--schedule "sleep:5,stop,add,sleep:2,remove,cont,sleep:5"`) each run 3 times, each on a fresh cluster; all 6 must pass. Report per run: PASS/FAIL, ops, failed ops, violations, max latency, run id, history file. Before gate 2, confirm `scripts/check.sh` passes `--schedule` through to mrc-check.
+- **check.sh header comment** noting the R13 schedule (plan step 7): allowed; ask before editing as usual.
 
 ## M3 clarifications (decided 2026-12-03, from the builder's M3 plan)
 - **Plan:** the 26 steps as proposed, in four parts: A common (1-5), B node (6-12), C testkit/coordinator/cluster-ctl (13-19), D router (20-24), E end to end (25-26). One branch `m3-live-membership` with review checkpoints after steps 5, 12, 19 and 24 (M3-G13; rejected: m3a/b/c, because merging the coordinator before the router would leave `main` with routers leaking `MRCMOVED` to clients). Every step leaves `cargo test` passing; every new concurrency test passes 5 runs in a row before the milestone merges (D7e).

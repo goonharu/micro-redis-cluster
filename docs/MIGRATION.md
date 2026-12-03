@@ -609,4 +609,12 @@ proxy (D7c) to hold or slow traffic where needed. Every concurrency test passes
 | A SET whose connection broke after sending is not retried | Router + proxy | R5 |
 | The retry budget starts at the first refusal | Router test | R7 |
 | A router two changes behind, refused with an unpublished epoch, retries on the published ring at once | Router + proxy (hold step 4 of the second change) | R13 |
-| The whole thing, black box | `scripts/check.sh` (mrc-check): default schedule with 1 router (M3), 2 routers with one paused (M4) | Sections 1, 8 |
+| The whole thing, black box | `scripts/check.sh` (mrc-check): default schedule with 1 router (M3), 2 routers with one paused (M4), and two changes inside one pause (M4) | Sections 1, 8 |
+
+**Limit of the black-box runs (M4-G1).** mrc-check runs its schedule steps one
+after another, and `remove` blocks until the change has finished. So a schedule
+such as `stop,add,sleep:2,remove,cont` wakes the paused router two changes
+behind with both new epochs already published. mrc-check never puts a router
+inside steps 4-5 of a change, where a refusal carries an epoch that is not yet
+published. That window (R13) is proved by the Router + proxy test above that
+holds step 4 of the second change, not by mrc-check.
