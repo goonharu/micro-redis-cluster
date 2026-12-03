@@ -8,6 +8,7 @@
 
 use std::future::pending;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -37,6 +38,8 @@ pub struct Proxy {
     /// How often `cut` was called. A connection is cut once this passes the
     /// value it saw when it opened.
     cuts: watch::Sender<u64>,
+    /// Set by `stop`: every new connection is closed at once.
+    stopped: Arc<AtomicBool>,
 }
 
 impl Proxy {
@@ -49,11 +52,22 @@ impl Proxy {
             requests: Gate::default(),
             replies: Gate::default(),
             cuts: watch::Sender::new(0),
+            stopped: Arc::default(),
         };
         let (requests, replies) = (proxy.requests.clone(), proxy.replies.clone());
         let cuts = proxy.cuts.clone();
+        let stopped = Arc::clone(&proxy.stopped);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
+                // Read before anything else: a cut or stop from here on cuts
+                // this connection too, even while it is still being set up.
+                // (`stop` sets the flag before it cuts, so one of the two
+                // checks always sees it.)
+                let opened_at = *cuts.borrow();
+                if stopped.load(Ordering::SeqCst) {
+                    drop(inbound);
+                    continue;
+                }
                 // A target that cannot be reached closes the connection.
                 let Ok(outbound) = TcpStream::connect(target).await else {
                     continue;
@@ -62,7 +76,7 @@ impl Proxy {
                 outbound.set_nodelay(true).unwrap();
                 let conn = Arc::new(Conn {
                     first: OnceLock::new(),
-                    opened_at: *cuts.borrow(),
+                    opened_at,
                     cuts: cuts.subscribe(),
                 });
                 let (in_read, in_write) = inbound.into_split();
@@ -111,6 +125,14 @@ impl Proxy {
     /// late copy; the target's replies are thrown away (M3-G12).
     pub fn cut(&self) {
         self.cuts.send_modify(|cuts| *cuts += 1);
+    }
+
+    /// Act as a stopped node: close every open connection, as `cut` does,
+    /// and close each new one at once. The port stays taken, so nothing
+    /// else can be given it (D7e).
+    pub fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        self.cut();
     }
 
     /// Hold nothing more from now on, but keep holding what is held until

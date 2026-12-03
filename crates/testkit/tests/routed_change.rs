@@ -120,3 +120,55 @@ async fn pushes_during_a_change_are_applied_exactly_once_s15() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_stale_router_retries_safely_past_a_stopped_removed_node_q12() {
+    let cluster = Cluster::start(3, 1).await;
+    let gone = 0;
+    // One list per key, through the router, which keeps a connection to
+    // every node in its pools.
+    let mut c = cluster.client(0).await;
+    let keys: Vec<String> = (0..KEYS).map(|i| format!("l{i}")).collect();
+    for key in &keys {
+        assert_eq!(ask(&mut c, &["RPUSH", key, "a"]).await, Frame::Integer(1));
+    }
+    // Removed behind the router's back, then stopped: the router's view
+    // still sends its keys there, on connections that are now closed.
+    let removed = cluster.nodes[gone].id();
+    assert_eq!(change(&cluster, "MRC.REMOVENODE", &removed).await, ok());
+    cluster.nodes[gone].proxy.stop();
+    assert_eq!(epoch_of_router(&mut c).await, 1);
+
+    // Every push, including those on the removed node's keys, lands exactly
+    // once, with no error.
+    for key in &keys {
+        assert_eq!(
+            ask(&mut c, &["RPUSH", key, "b"]).await,
+            Frame::Integer(2),
+            "{key}"
+        );
+    }
+    for key in &keys {
+        assert_eq!(
+            ask(&mut c, &["LRANGE", key, "0", "-1"]).await,
+            Frame::Array(vec![bulk("a"), bulk("b")]),
+            "{key}"
+        );
+    }
+    assert_eq!(epoch_of_router(&mut c).await, 2);
+    assert!(keys.iter().any(|key| cluster.owner(key) == gone));
+}
+
+/// The router's epoch, from its `MRC.INFO`.
+async fn epoch_of_router(c: &mut Client) -> i64 {
+    let Frame::Bulk(text) = ask(c, &["MRC.INFO"]).await else {
+        panic!("no MRC.INFO");
+    };
+    let text = String::from_utf8(text.to_vec()).unwrap();
+    text.lines()
+        .find_map(|line| line.strip_prefix("epoch:"))
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap()
+}

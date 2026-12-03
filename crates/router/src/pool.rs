@@ -53,6 +53,11 @@ impl NodePool {
         }
     }
 
+    /// The node's ID.
+    pub fn addr(&self) -> &NodeId {
+        &self.addr
+    }
+
     /// Run one command on the node. An error reply from the node is `Ok`.
     ///
     /// The connection goes back to the pool only after a complete reply. On

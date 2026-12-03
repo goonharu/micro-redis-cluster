@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
@@ -182,29 +183,43 @@ async fn a_nodes_own_errors_reach_the_client() {
 }
 
 #[tokio::test]
-async fn only_an_unreachable_nodes_keys_fail_g11() {
+async fn only_an_unreachable_nodes_keys_wait_d11a() {
+    // M1 answered these at once with the G11 error. Since M3 a command that
+    // never reached its node is retried within its 20s budget (D11a, D11c);
+    // the budget's end is tested in the router's unit tests. What still
+    // holds: the other node's keys are unaffected.
     let dead = REFUSING.to_string();
     let live = start_node().await;
     let addrs = [live.clone(), dead.clone()];
-    let router = cluster(&addrs).await;
+    let router = Arc::new(cluster(&addrs).await);
     let (good, bad) = (key_on(&addrs, &live), key_on(&addrs, &dead));
 
-    assert_eq!(
-        run(&router, &["SET", &bad, "v"]).await,
-        err(NODE_UNAVAILABLE)
-    );
-    assert_eq!(
-        run(&router, &["RPUSH", &bad, "v"]).await,
-        err(NODE_UNAVAILABLE)
-    );
+    let waiting: Vec<_> = [
+        vec!["SET", &bad, "v"],
+        vec!["RPUSH", &bad, "v"],
+        vec!["EXISTS", &good, &bad],
+        vec!["EXISTS", &bad, &good],
+    ]
+    .into_iter()
+    .map(|parts| {
+        let command = command::parse(&args(&parts)).unwrap();
+        let router = Arc::clone(&router);
+        tokio::spawn(async move { router.execute(command).await })
+    })
+    .collect();
+
     assert_eq!(run(&router, &["SET", &good, "v"]).await, ok());
     assert_eq!(run(&router, &["GET", &good]).await, bulk("v"));
-    // Part of a sum is no answer.
-    for keys in [[&good, &bad], [&bad, &good]] {
-        let parts = ["EXISTS", keys[0], keys[1]];
-        assert_eq!(run(&router, &parts).await, err(NODE_UNAVAILABLE));
-    }
     assert_eq!(run(&router, &["EXISTS", &good]).await, Frame::Integer(1));
+    for task in &waiting {
+        assert!(
+            !task.is_finished(),
+            "answered although its node is unreachable"
+        );
+    }
+    for task in waiting {
+        task.abort();
+    }
 }
 
 #[tokio::test]

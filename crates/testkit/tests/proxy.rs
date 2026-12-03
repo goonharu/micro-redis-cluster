@@ -219,3 +219,15 @@ async fn hold_no_more_lets_new_traffic_pass_and_keeps_what_is_held() {
     proxy.release(Requests);
     expect(&mut b1, RING).await;
 }
+
+#[tokio::test]
+async fn stop_closes_open_and_new_connections() {
+    let (proxy, server) = setup().await;
+    let (mut a, _b) = connect(&proxy, &server).await;
+    proxy.stop();
+    let mut buf = [0; 1];
+    assert_eq!(within(a.read(&mut buf)).await.unwrap(), 0);
+    let mut late = TcpStream::connect(proxy.addr()).await.unwrap();
+    let _ = late.write_all(RING.as_bytes()).await;
+    assert!(matches!(within(late.read(&mut buf)).await, Ok(0) | Err(_)));
+}
