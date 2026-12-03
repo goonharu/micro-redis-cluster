@@ -29,11 +29,10 @@ async fn answer(id: u64, node: &NodeHandle, addr: &str, request: Request) -> Fra
             Some(keys) => info(addr, keys),
             None => actor_gone(id),
         },
-        // The session rules accept these only at the coordinator.
-        Request::Internal(Internal::Ring | Internal::Status) => {
-            error!(id, "coordinator command accepted by a node");
-            Frame::Error("ERR internal error: not a coordinator".into())
-        }
+        // Coordinator commands: the session rules never let them through here.
+        // The node's own migration commands land here only until the node
+        // implements them (M3 steps 6 and 9-11).
+        Request::Internal(other) => not_handled(id, other.name()),
     }
 }
 
@@ -46,6 +45,11 @@ fn info(addr: &str, keys: usize) -> Frame {
         keys: Some(keys),
     }
     .to_frame()
+}
+
+fn not_handled(id: u64, command: &str) -> Frame {
+    error!(id, command, "internal command not handled by a node");
+    Frame::Error(format!("ERR internal error: {command} is not handled by a node").into())
 }
 
 fn actor_gone(id: u64) -> Frame {

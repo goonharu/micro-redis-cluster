@@ -66,6 +66,20 @@ impl Coordinator {
             .to_frame(),
             Request::Internal(Internal::Ring) => self.ring.to_frame(),
             Request::Internal(Internal::Status) => self.status().await.to_frame(),
+            // Node commands: the session rules never let them through here.
+            // ADDNODE and REMOVENODE land here only until the coordinator runs
+            // changes (M3 step 18).
+            Request::Internal(other) => {
+                let command = other.name();
+                error!(
+                    id,
+                    command, "internal command not handled by the coordinator"
+                );
+                Frame::Error(
+                    format!("ERR internal error: {command} is not handled by the coordinator")
+                        .into(),
+                )
+            }
             // The session rules let no data command through (M1 G15).
             Request::Data(_) => {
                 error!(id, "data command accepted by the coordinator");

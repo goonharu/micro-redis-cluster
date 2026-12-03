@@ -11,6 +11,8 @@ use bytes::Bytes;
 
 use crate::command::{self, Command, NOT_AN_INTEGER, unknown_command, wrong_arity};
 use crate::resp::{self, Frame};
+use crate::ring_push::RingPush;
+use crate::transfer::{ExportRequest, ImportRequest};
 
 /// Reply to `SELECT n` for any 32-bit integer `n` other than 0 (S13, confirmed
 /// against Redis 8.10.2 in cluster mode).
@@ -40,16 +42,106 @@ impl Role {
     }
 }
 
-/// An internal (`MRC.*`) command that the process's role accepts (D3).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// An internal (`MRC.*`) command that the process's role accepts (D3), with
+/// its arguments already validated.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Internal {
-    /// `MRC.INFO`: the process describes itself (D6d).
+    /// `MRC.INFO`: the process describes itself (D6d). Every role.
     Info,
-    /// `MRC.RING`: the current ring (M1 Q1). Coordinator only.
+    /// `MRC.RING`: the published ring (M1 Q1). Coordinator only.
     Ring,
     /// `MRC.STATUS`: the cluster's state, for `cluster-ctl` (M1 G12).
     /// Coordinator only.
     Status,
+    /// `MRC.SETRING`: install a ring (D8). Node only.
+    SetRing(RingPush),
+    /// `MRC.PREPARE`: freeze for the next ring (D10 step 1). Node only.
+    Prepare(RingPush),
+    /// `MRC.EXPORT`: a chunk of the frozen snapshot (D10 step 2). Node only.
+    Export(ExportRequest),
+    /// `MRC.IMPORT`: store a chunk (D10 step 3). Node only.
+    Import(ImportRequest),
+    /// `MRC.ADDNODE <addr>` (D12c). Coordinator only. The address is checked
+    /// by the coordinator's validation (D12d), in its order.
+    AddNode(Bytes),
+    /// `MRC.REMOVENODE <addr>` (D12c). Coordinator only.
+    RemoveNode(Bytes),
+}
+
+impl Internal {
+    /// The command's name, lower case, as in error replies and logs.
+    pub fn name(&self) -> &'static str {
+        match self {
+            Self::Info => "mrc.info",
+            Self::Ring => "mrc.ring",
+            Self::Status => "mrc.status",
+            Self::SetRing(_) => "mrc.setring",
+            Self::Prepare(_) => "mrc.prepare",
+            Self::Export(_) => "mrc.export",
+            Self::Import(_) => "mrc.import",
+            Self::AddNode(_) => "mrc.addnode",
+            Self::RemoveNode(_) => "mrc.removenode",
+        }
+    }
+}
+
+/// Builds an internal command from the arguments after its name; `Err` is
+/// the error reply.
+type InternalParser = fn(&[Bytes]) -> Result<Internal, Frame>;
+
+const NODE: &[Role] = &[Role::Node];
+const COORDINATOR: &[Role] = &[Role::Coordinator];
+const EVERY_ROLE: &[Role] = &[Role::Node, Role::Router, Role::Coordinator];
+
+/// Internal command name (upper case) → the roles that accept it, and its
+/// parser. Any other `MRC.*`, or one sent to a role not listed, is an unknown
+/// command, like any name that does not exist; in particular a router never
+/// forwards one (D3).
+const INTERNAL: &[(&str, &[Role], InternalParser)] = &[
+    ("MRC.INFO", EVERY_ROLE, |args| no_args(args, Internal::Info)),
+    ("MRC.RING", COORDINATOR, |args| {
+        no_args(args, Internal::Ring)
+    }),
+    ("MRC.STATUS", COORDINATOR, |args| {
+        no_args(args, Internal::Status)
+    }),
+    ("MRC.SETRING", NODE, |args| {
+        RingPush::parse(args)
+            .map(Internal::SetRing)
+            .map_err(|err| err.to_frame("mrc.setring"))
+    }),
+    ("MRC.PREPARE", NODE, |args| {
+        RingPush::parse(args)
+            .map(Internal::Prepare)
+            .map_err(|err| err.to_frame("mrc.prepare"))
+    }),
+    ("MRC.EXPORT", NODE, |args| {
+        ExportRequest::parse(args)
+            .map(Internal::Export)
+            .map_err(|err| err.to_frame("mrc.export"))
+    }),
+    ("MRC.IMPORT", NODE, |args| {
+        ImportRequest::parse(args)
+            .map(Internal::Import)
+            .map_err(|err| err.to_frame("mrc.import"))
+    }),
+    ("MRC.ADDNODE", COORDINATOR, |args| match args {
+        [addr] => Ok(Internal::AddNode(addr.clone())),
+        _ => Err(wrong_arity("mrc.addnode")),
+    }),
+    ("MRC.REMOVENODE", COORDINATOR, |args| match args {
+        [addr] => Ok(Internal::RemoveNode(addr.clone())),
+        _ => Err(wrong_arity("mrc.removenode")),
+    }),
+];
+
+/// For a command that takes no arguments.
+fn no_args(args: &[Bytes], internal: Internal) -> Result<Internal, Frame> {
+    if args.is_empty() {
+        Ok(internal)
+    } else {
+        Err(wrong_arity(internal.name()))
+    }
 }
 
 /// What the connection task should do with one command.
@@ -74,11 +166,10 @@ pub fn step(role: Role, args: &[Bytes]) -> Step {
     if name.eq_ignore_ascii_case(b"PING") {
         return Step::Reply(ping(rest));
     }
-    if let Some((internal, lower_name)) = internal(role, name) {
-        return if rest.is_empty() {
-            Step::Internal(internal)
-        } else {
-            Step::Reply(wrong_arity(lower_name))
+    if let Some(parse) = internal(role, name) {
+        return match parse(rest) {
+            Ok(internal) => Step::Internal(internal),
+            Err(error) => Step::Reply(error),
         };
     }
     if role == Role::Coordinator {
@@ -94,20 +185,14 @@ pub fn step(role: Role, args: &[Bytes]) -> Step {
     }
 }
 
-/// The internal command called `name` if `role` accepts it, with its name for
-/// arity errors. Any other `MRC.*` is an unknown command, like any name that
-/// does not exist; in particular a router never forwards one (D3).
-fn internal(role: Role, name: &[u8]) -> Option<(Internal, &'static str)> {
-    let found = if name.eq_ignore_ascii_case(b"MRC.INFO") {
-        return Some((Internal::Info, "mrc.info"));
-    } else if name.eq_ignore_ascii_case(b"MRC.RING") {
-        (Internal::Ring, "mrc.ring")
-    } else if name.eq_ignore_ascii_case(b"MRC.STATUS") {
-        (Internal::Status, "mrc.status")
-    } else {
-        return None;
-    };
-    (role == Role::Coordinator).then_some(found)
+/// The parser of the internal command called `name`, if `role` accepts it.
+fn internal(role: Role, name: &[u8]) -> Option<InternalParser> {
+    INTERNAL
+        .iter()
+        .find(|(entry, roles, _)| {
+            name.eq_ignore_ascii_case(entry.as_bytes()) && roles.contains(&role)
+        })
+        .map(|(_, _, parse)| *parse)
 }
 
 /// `PING [message]` (Mini 2 D1b): `+PONG`, or the message echoed as a bulk
@@ -316,12 +401,162 @@ mod tests {
         }
     }
 
+    const A: &str = "127.0.0.1:7001";
+
+    #[test]
+    fn a_node_accepts_its_migration_commands() {
+        let cases: [(&[&str], Internal); 5] = [
+            (
+                &["MRC.SETRING", A, "1", "100", A],
+                Internal::SetRing(RingPush::parse(&args(&[A, "1", "100", A])).unwrap()),
+            ),
+            (
+                &["mrc.prepare", A, "2", "100", A],
+                Internal::Prepare(RingPush::parse(&args(&[A, "2", "100", A])).unwrap()),
+            ),
+            (
+                &["Mrc.Export", "2", "0", "256"],
+                Internal::Export(ExportRequest {
+                    epoch: 2,
+                    cursor: 0,
+                    count: 256,
+                }),
+            ),
+            (
+                &["MRC.IMPORT", "2", "k", "string", "v"],
+                Internal::Import(ImportRequest::parse(&args(&["2", "k", "string", "v"])).unwrap()),
+            ),
+            (
+                &["MRC.IMPORT", "2", "l", "list", "1", "a"],
+                Internal::Import(
+                    ImportRequest::parse(&args(&["2", "l", "list", "1", "a"])).unwrap(),
+                ),
+            ),
+        ];
+        for (parts, internal) in cases {
+            assert_eq!(
+                run_as(Role::Node, parts),
+                Step::Internal(internal),
+                "{parts:?}"
+            );
+            for role in [Role::Router, Role::Coordinator] {
+                let Step::Reply(Frame::Error(text)) = run_as(role, parts) else {
+                    panic!("{role:?} accepted {parts:?}");
+                };
+                assert!(
+                    text.starts_with(b"ERR unknown command"),
+                    "{role:?} {parts:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_migration_commands_are_answered_by_the_session() {
+        for (parts, reply) in [
+            (
+                &["MRC.SETRING", A, "1", "100"][..],
+                "ERR wrong number of arguments for 'mrc.setring' command",
+            ),
+            (
+                &["MRC.PREPARE", A, "x", "100", A],
+                "ERR mrc bad ring: epoch is not an integer",
+            ),
+            (
+                &["MRC.SETRING", A, "1", "100", "127.0.0.1:7002", A],
+                "ERR mrc bad ring: members are not sorted",
+            ),
+            (
+                &["MRC.EXPORT", "2", "0"],
+                "ERR wrong number of arguments for 'mrc.export' command",
+            ),
+            (
+                &["MRC.EXPORT", "2", "0", "0"],
+                "ERR mrc.export: count must be an integer from 1 to 1024",
+            ),
+            (
+                &["MRC.IMPORT", "2"],
+                "ERR wrong number of arguments for 'mrc.import' command",
+            ),
+            (
+                &["MRC.IMPORT", "2", "k", "hash", "v"],
+                "ERR mrc.import: a type must be string or list",
+            ),
+        ] {
+            assert_eq!(run_as(Role::Node, parts), err(reply), "{parts:?}");
+        }
+    }
+
+    #[test]
+    fn the_coordinator_accepts_membership_changes() {
+        for (name, lower) in [
+            ("MRC.ADDNODE", "mrc.addnode"),
+            ("mrc.removenode", "mrc.removenode"),
+        ] {
+            // Any one argument: the coordinator's validation checks it (D12d).
+            for addr in [A, "not an address", ""] {
+                let addr_bytes = Bytes::copy_from_slice(addr.as_bytes());
+                let expected = if lower == "mrc.addnode" {
+                    Internal::AddNode(addr_bytes)
+                } else {
+                    Internal::RemoveNode(addr_bytes)
+                };
+                let step = run_as(Role::Coordinator, &[name, addr]);
+                assert_eq!(step, Step::Internal(expected), "{name} {addr:?}");
+            }
+            let arity = err(&format!(
+                "ERR wrong number of arguments for '{lower}' command"
+            ));
+            assert_eq!(run_as(Role::Coordinator, &[name]), arity);
+            assert_eq!(run_as(Role::Coordinator, &[name, A, A]), arity);
+            for role in [Role::Node, Role::Router] {
+                assert_eq!(
+                    run_as(role, &[name, A]),
+                    err(&format!(
+                        "ERR unknown command '{name}', with args beginning with: '{A}' "
+                    ))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn internal_names_match_their_commands() {
+        for (parts, name) in [
+            (&["MRC.INFO"][..], "mrc.info"),
+            (&["MRC.RING"], "mrc.ring"),
+            (&["MRC.STATUS"], "mrc.status"),
+            (&["MRC.ADDNODE", A], "mrc.addnode"),
+            (&["MRC.REMOVENODE", A], "mrc.removenode"),
+            (&["MRC.SETRING", A, "1", "1", A], "mrc.setring"),
+            (&["MRC.PREPARE", A, "1", "1", A], "mrc.prepare"),
+            (&["MRC.EXPORT", "1", "0", "1"], "mrc.export"),
+            (&["MRC.IMPORT", "1", "k", "string", "v"], "mrc.import"),
+        ] {
+            let accepted = [Role::Node, Role::Coordinator]
+                .into_iter()
+                .find_map(|role| match run_as(role, parts) {
+                    Step::Internal(internal) => Some(internal),
+                    _ => None,
+                })
+                .expect("accepted by some role");
+            assert_eq!(accepted.name(), name);
+            assert_eq!(parts[0].to_ascii_lowercase(), name);
+        }
+    }
+
     #[test]
     fn a_router_rejects_every_mrc_command_but_info_d3() {
         for name in [
             "MRC.RING",
             "MRC.STATUS",
             "mrc.status",
+            "MRC.SETRING",
+            "MRC.PREPARE",
+            "MRC.EXPORT",
+            "MRC.IMPORT",
+            "MRC.ADDNODE",
+            "MRC.REMOVENODE",
             "MRC.",
             "MRC.GET",
             "MRC.INFOX",
@@ -348,7 +583,20 @@ mod tests {
             Step::Reply(Frame::Simple("PONG".into()))
         );
         for name in [
-            "GET", "SET", "EXISTS", "LPUSH", "RPUSH", "LLEN", "LRANGE", "SELECT", "FOO", "MRC.FOO",
+            "GET",
+            "SET",
+            "EXISTS",
+            "LPUSH",
+            "RPUSH",
+            "LLEN",
+            "LRANGE",
+            "SELECT",
+            "FOO",
+            "MRC.FOO",
+            "MRC.SETRING",
+            "MRC.PREPARE",
+            "MRC.EXPORT",
+            "MRC.IMPORT",
         ] {
             // Unknown even with the wrong number of arguments.
             assert_eq!(
