@@ -118,3 +118,19 @@ the AI's own fixes created a new hole that a second review pass caught.
 - **Why it was wrong:** the file-copy tool read the architect chat's edited file before it was fully written, so each write delivered the PREVIOUS version. The editor was innocent.
 - **How we caught it:** checking the file size on the Mac right after a write: it matched the previous edit, not the new one.
 - **Fix:** wait a few seconds after writing, then verify the size on the Mac after every write.
+
+## AI-13: Rewriting files without asking (process, M4 step 3)
+- **Date:** 2026-12-03
+- **Who:** builder
+- **What it suggested or did:** ran `cargo fmt` (which rewrites files) instead of the allow-listed `cargo fmt --check`, and made two edits with `perl -pi` in the shell instead of the edit tool.
+- **Why it was wrong:** CLAUDE.md requires asking before every file edit. Shell rewrites skip the edit tool's review, so Goon could not see or approve those changes. Only the step's own test file changed this time, but the same commands could have touched any file.
+- **How we caught it:** the builder reported it itself in the step 3 report, after checking `git diff --stat`.
+- **Fix:** only `cargo fmt --check`; every file edit goes through the edit tool with Goon's approval. The builder saved the rule to its memory.
+
+## AI-14: A flaky M3 test that passed the 5-run check (testing, found in M4 step 4)
+- **Date:** 2026-12-03
+- **Who:** builder (M3 tests)
+- **What it suggested or did:** M3's `routed_change` tests passed "5 runs in a row" (D7e) and were merged. One of them also checks correctness with a sleep (`done > 0 && done < 60` after 300ms at `routed_change.rs:102`), after we had already ruled out timing-based asserts in the M3 flaky-test round.
+- **Why it was wrong:** the 5 runs were of the test alone, on a quiet machine. Under load (load average ~7, the full suite in parallel) the file fails about 1 run in 5, on `main` too, and one failure is a client-visible G11 error on a push. A 5-run check that never applies load cannot see load-dependent bugs, and a sleep-based check fails whenever the machine is slow.
+- **How we caught it:** the builder repeated the suites many times while testing M4 step 4 and compared `main`, the step-3 commit and step 4 in a scratch worktree under the same load.
+- **Fix:** M4-G6 (in progress): find the cause of the G11 first (suspected: the test proxy turns its own failed connect into "broke after sending"), fix it, replace the sleep check with a count, and run D7e's 5-run check on the whole workspace suite from now on.
